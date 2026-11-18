@@ -171,13 +171,54 @@ def test_tpd_depletion_transverse_projection_is_divergence_free():
     ex = np.asarray(jnp.fft.ifft2(-1j * jnp.asarray(cfg["grid"]["kx"])[:, None] * phi_k))
     ey = np.asarray(jnp.fft.ifft2(-1j * jnp.asarray(cfg["grid"]["ky"])[None, :] * phi_k))
     rho = np.asarray(jnp.fft.ifft2(light.k_sq * phi_k))
-    np.testing.assert_allclose(f_raw[..., 0], ex * rho, rtol=1e-11, atol=1e-11 * np.abs(ex * rho).max())
-    np.testing.assert_allclose(f_raw[..., 1], ey * rho, rtol=1e-11, atol=1e-11 * np.abs(ey * rho).max())
+    # unprojected, the term is E div E on the anti-aliased band (test_tpd_depletion_is_band_limited_like_lpse)
+    band = np.asarray(light.tpd_band)
+    for comp, e in ((0, ex), (1, ey)):
+        want = np.fft.ifft2(band * np.fft.fft2(e * rho))
+        np.testing.assert_allclose(f_raw[..., comp], want, rtol=1e-11, atol=1e-11 * np.abs(want).max())
     # the projection only removes the longitudinal part: transverse content is unchanged
     fx_raw_k, fy_raw_k = np.fft.fft2(f_raw[..., 0]), np.fft.fft2(f_raw[..., 1])
     transverse_raw = ky * fx_raw_k - kx * fy_raw_k
     transverse_t = ky * fx_k - kx * fy_k
     np.testing.assert_allclose(transverse_t, transverse_raw, rtol=0, atol=1e-10 * np.abs(transverse_raw).max())
+
+
+def test_tpd_depletion_is_band_limited_like_lpse():
+    """LPSE ``LwSolver::makeTpdPumpDepletion`` (``LwSolver.cpp:1758-1791``), transcribed: E div E is
+    transformed and, mode by mode, replaced by its transverse part where the mode is outside the
+    anti-aliasing region and ``K^2 > 0`` (and inside the kFilter disc), and zeroed everywhere else.
+    The product of two in-band EPW fields reaches twice the band edge; its aliases land outside the
+    band, which the mask removes. Checked on a random in-band potential whose raw product puts
+    > 1 % of its power outside the band; tolerance 1e-10 of the largest mode, fixed in advance."""
+    from adept._lpse2d_cpp.core.light import CoupledLight
+
+    for k_filter in (False, True):
+        cfg = _base_cfg()
+        cfg["terms"]["light"] = {"pump_depletion": True, "tpd_k_filter": k_filter}
+        cfg = _finish_cfg(cfg)
+        light = CoupledLight(cfg)
+        phi_k = _random_phi(cfg, 43)
+        kx = np.asarray(cfg["grid"]["kx"])[:, None]
+        ky = np.asarray(cfg["grid"]["ky"])[None, :]
+        k_sq = kx**2 + ky**2
+        in_aa = np.asarray(cfg["grid"]["light_low_pass_filter_grid"]) > 0.0  # LPSE !insideAntiAliasRegion
+        k0_max_sq = (1.2 * light.w0 / light.c) ** 2 * (1.0 - 0.25) if k_filter else np.inf
+        keep = in_aa & (k_sq > 0.0) & (k_sq < k0_max_sq)
+
+        ex = np.fft.ifft2(-1j * kx * np.asarray(phi_k))
+        ey = np.fft.ifft2(-1j * ky * np.asarray(phi_k))
+        div_e = np.fft.ifft2(k_sq * np.asarray(phi_k))
+        fx, fy = np.fft.fft2(ex * div_e), np.fft.fft2(ey * div_e)
+        out_of_band = np.sum(np.abs(fx[~in_aa]) ** 2 + np.abs(fy[~in_aa]) ** 2)
+        assert out_of_band > 0.01 * np.sum(np.abs(fx) ** 2 + np.abs(fy) ** 2)  # the mask matters here
+        longitudinal = (kx * fx + ky * fy) / np.where(k_sq > 0.0, k_sq, 1.0)
+        want_x = np.where(keep, fx - kx * longitudinal, 0.0)
+        want_y = np.where(keep, fy - ky * longitudinal, 0.0)
+
+        f = np.asarray(light.tpd_depletion_vector(phi_k))
+        scale = max(np.abs(want_x).max(), np.abs(want_y).max())
+        np.testing.assert_allclose(np.fft.fft2(f[..., 0]), want_x, rtol=0, atol=1e-10 * scale)
+        np.testing.assert_allclose(np.fft.fft2(f[..., 1]), want_y, rtol=0, atol=1e-10 * scale)
 
 
 def test_tpd_depletion_k_filter_masks_light_band():
@@ -220,7 +261,18 @@ def test_lpse_landau_form_prefactor_ratio():
 def test_landau_threshold_multiplier_and_form_flow_through_the_solver():
     from adept._lpse2d_cpp.core.epw import SpectralEPWSolver, analytic_landau_rate, landau_damping_rate
 
-    cfg = _finish_cfg(_base_cfg())
+    # the default form is LPSE's relativistic one (Phase 3, C1); the MATLAB form stays an option
+    default_cfg = _finish_cfg(_base_cfg())
+    relativistic = deepcopy(_base_cfg())
+    relativistic["terms"]["epw"]["damping"]["landau_form"] = "relativistic"
+    np.testing.assert_allclose(
+        np.asarray(analytic_landau_rate(default_cfg)),
+        np.asarray(analytic_landau_rate(_finish_cfg(relativistic))),
+        rtol=1e-12,
+    )
+    matlab = deepcopy(_base_cfg())
+    matlab["terms"]["epw"]["damping"]["landau_form"] = "matlab"
+    cfg = _finish_cfg(matlab)
     base = np.asarray(analytic_landau_rate(cfg))
     k_sq = jnp.asarray(cfg["grid"]["kx"])[:, None] ** 2 + jnp.asarray(cfg["grid"]["ky"])[None, :] ** 2
     derived = cfg["units"]["derived"]
@@ -410,6 +462,47 @@ def test_noise_max_wavenumber_masks_the_kick():
     assert np.all(kick[outside] == 0.0) and np.all(kick[~outside & (kx**2 + ky**2 > 0)] > 0.0)
 
 
+def test_noise_max_wavenumber_zeroes_the_potential_above_it():
+    """LPSE ``addNoiseToPotential_fft`` zeroes the potential wherever it adds no noise (k = 0, the
+    anti-aliased region, ``|k| >= lw.noise.maxWavenumber``; ZakharovSolver.cpp:2694, :2770) on every
+    LW step with noise on (physics review 2026-11-16, B7). One separate-solver step (uniform density,
+    no sources) from an O(1) potential filling the whole band: zero at and above the cap up to the
+    x-space round trip's round-off (atol 1e-12; the old code only withheld the noise there and left
+    O(1) modes), and below it the step without a cap (same seed, same phases; rtol 1e-12). With the
+    noise off the cap does nothing. As in LPSE the zeroing sits in the noise operation, so a density
+    gradient or a source can refill those modes later in the same step."""
+    from adept._lpse2d_cpp.core.epw import SpectralEPWSolver
+
+    def solver(noise=True, **source):
+        cfg = _noise_cfg("flat", noise_amplitude=1e-6, **source)
+        cfg["terms"]["epw"]["source"]["noise"] = noise
+        cfg["terms"]["epw"]["damping"] = {"collisions": False, "landau": False}
+        return cfg, SpectralEPWSolver(cfg)
+
+    cfg, capped = solver(noise_max_wavenumber=2.0)
+    _, free = solver()
+    nx, ny = cfg["grid"]["nx"], cfg["grid"]["ny"]
+    rng = np.random.default_rng(3)
+    phi = jnp.asarray((rng.normal(size=(nx, ny)) + 1j * rng.normal(size=(nx, ny))) * cfg["grid"]["zero_mask"])
+    y = {"epw": phi, "E0": jnp.zeros((nx, ny, 2), dtype=jnp.complex128)}
+    derived = cfg["units"]["derived"]
+    k = np.sqrt(np.asarray(cfg["grid"]["kx"])[:, None] ** 2 + np.asarray(cfg["grid"]["ky"])[None, :] ** 2)
+    above = k >= 2.0 * derived["w0"] / derived["c"]
+    assert above.sum() > 10 and (~above).sum() > 10
+
+    out_capped, _ = capped.advance(0.0, y, None)
+    out_free, _ = free.advance(0.0, y, None)
+    out_capped, out_free = np.asarray(out_capped), np.asarray(out_free)
+    assert np.max(np.abs(out_capped[above])) < 1e-12
+    assert np.min(np.abs(out_free[above])) > 1e-3
+    np.testing.assert_allclose(out_capped[~above], out_free[~above], rtol=1e-12, atol=1e-12)
+
+    _, quiet = solver(noise=False, noise_max_wavenumber=2.0)
+    assert quiet.noise_band is None
+    out_quiet, _ = quiet.advance(0.0, y, None)
+    assert np.min(np.abs(np.asarray(out_quiet)[above])) > 1e-3
+
+
 # --------------------------------------------------- absorbers and band caps --
 
 
@@ -440,9 +533,14 @@ def test_exp_absorbing_profile_matches_lpse_formula():
     assert np.asarray(cfg2["grid"]["absorbing_rate"]).max() <= 150.0 * (1.0 + 1e-9)
 
 
-def test_tanh_profile_is_the_default_and_unchanged():
+def test_tanh_profile_is_unchanged_and_exp_is_the_default():
+    """The tanh layer (pre-C++ default) is unchanged as an option; the default is LPSE's exp (C4)."""
+    from adept._lpse2d_cpp.datamodel import GridModel
+
+    assert GridModel.model_fields["boundary_profile"].default == "exp"
     cfg = _base_cfg()
     cfg["terms"]["epw"]["boundary"] = {"x": "absorbing", "y": "periodic"}
+    cfg["grid"]["boundary_profile"] = "tanh"
     cfg = _finish_cfg(cfg)
     from adept._base_ import get_envelope
 
