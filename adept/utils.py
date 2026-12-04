@@ -214,7 +214,6 @@ def all_reduce_gradients(gradients: list, num: int):
 def robust_log_artifacts(directory, retries=5, delay=5):
     from . import patched_mlflow as mlflow
 
-
     for attempt in range(retries):
         try:
             mlflow.log_artifacts(directory)
