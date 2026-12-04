@@ -85,7 +85,7 @@ def get_setup_files(config_name: str) -> dict:
     exo = ergoExo()
     with tempfile.TemporaryDirectory() as td:
         # Patch mlflow.log_params to avoid MLflow dependency
-        with patch("adept.utils.mlflow.log_params"):
+        with patch("adept.patched_mlflow.log_params"):
             exo._setup_(cfg, td, log=True)
 
         files = {}

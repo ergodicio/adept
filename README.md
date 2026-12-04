@@ -39,7 +39,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 ### As a dependency
 
 ```bash
-uv add "adept @ adept[mlflow] @ git+https://github.com/ergodicio/adept.git"
+uv add "adept[mlflow] @ git+https://github.com/ergodicio/adept.git"
 ```
 
 or, into an existing environment:
