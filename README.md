@@ -39,13 +39,13 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 ### As a dependency
 
 ```bash
-uv add "adept @ git+https://github.com/ergodicio/adept.git"
+uv add "adept @ adept[mlflow] @ git+https://github.com/ergodicio/adept.git"
 ```
 
 or, into an existing environment:
 
 ```bash
-uv pip install "git+https://github.com/ergodicio/adept.git"
+uv pip install "adept[mlflow] @ git+https://github.com/ergodicio/adept.git"
 ```
 
 ### For development
@@ -59,6 +59,8 @@ uv run pre-commit install
 
 `uv sync` creates `.venv/` and installs from `uv.lock`, so you get the exact versions CI uses. Python 3.11+ is
 required. Prefix commands with `uv run` and you never need to activate the environment.
+
+Use `uv sync --no-default-groups` when running the host-side tracking interfaces with a custom tracker and artifact sink. Install `adept[mlflow]` for legacy MLflow-backed Python workflows.
 
 For an NVIDIA GPU, sync the `gpu` extra instead, which pulls `jax[cuda12]`:
 
