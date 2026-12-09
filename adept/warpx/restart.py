@@ -1,0 +1,1247 @@
+"""Checkpoint/restart for the WarpX wrapper.
+
+A long WarpX run is split into *segments*: one segment per invocation of the
+same manifest (one Slurm job, one interactive session). Every segment runs in
+the same, stable run directory, restarts WarpX from the newest complete
+checkpoint, and either reaches the end of the simulation or stops at a fresh
+checkpoint so the next segment can continue.
+
+What a segment does (see :class:`RestartContext`):
+
+1. Takes an exclusive lock on the run directory and checks the MLflow run
+   (one MLflow run per simulation; a segment refuses to run under any other).
+2. Picks the restart source: the newest checkpoint with complete payload
+   (``Level_<n>/DM`` written after all field and particle data) *and*
+   evidence that WarpX finished writing it (WarpX exited 0 afterwards, a newer
+   checkpoint exists, or a later ``STEP`` line was printed). Anything else is
+   renamed ``*.incomplete`` and never used.
+3. Rewinds the outputs to that step: reduced-diagnostic rows and openPMD /
+   plotfile / histogram dumps written after the checkpoint are moved into
+   ``rewound/segment-<k>/`` (WarpX replays those steps).
+4. Runs WarpX with ``amr.restart=<checkpoint>`` on the command line, so the
+   ``inputs`` file is identical across segments. While it runs, a monitor
+   thread sends ``SIGUSR2`` (checkpoint and continue) on the wall-clock
+   checkpoint schedule and ``SIGUSR1`` (checkpoint and stop) when the stop
+   file appears (written by the job's preemption sentinel) or the Slurm job is
+   about to end. It also deletes all but the newest complete checkpoint.
+5. Classifies the result: the simulation reached its end (post-processing
+   follows), or it stopped at a checkpoint (:class:`WarpxCheckpointed` is
+   raised; the driver exits :data:`EXIT_CHECKPOINTED` and resubmits).
+
+The deck is adjusted for this mode by :func:`prepare_deck`: a signal-only
+checkpoint diagnostic (unless the deck already defines one),
+``warpx.break_signals = TERM USR1``, ``warpx.checkpoint_signals = USR2`` and
+``dump_last_timestep = 0`` on field diagnostics, so a stop does not add an
+off-cadence field dump. Diagnostic cadences are absolute step numbers in
+WarpX, so restarted series line up with an uninterrupted run.
+
+WarpX checkpoints do not contain RNG state: with collisions or other
+stochastic physics a restarted run is statistically, not bitwise, equivalent
+to an uninterrupted one.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as _dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import threading
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from . import deck as _deck
+
+# Exit status a driver returns when the simulation stopped at a checkpoint and
+# should be resubmitted (sysexits.h EX_TEMPFAIL, "try again later").
+EXIT_CHECKPOINTED = 75
+
+STATE_FILE = "adept_restart.json"
+LOCK_FILE = "adept_restart.lock"
+BASE_DECK_FILE = "inputs.base"
+SEGMENTS_DIR = "segments"
+REWOUND_DIR = "rewound"
+DEFAULT_CHK_DIAG = "adept_chk"
+DEFAULT_CHK_PREFIX = "restart/chk"
+STOP_FILE_ENV = "ADEPT_WARPX_STOP_FILE"
+# Seconds between monitor checks (tests shorten it).
+POLL_ENV = "ADEPT_WARPX_RESTART_POLL"
+
+STOP_SIGNAL = signal.SIGUSR1  # WarpX: checkpoint (dump_last_timestep) and stop
+CHECKPOINT_SIGNAL = signal.SIGUSR2  # WarpX: checkpoint and continue
+END_KEYS = ("max_step", "stop_time")
+
+# Preempt QOS defaults (minutes): first checkpoint just before the 2 h
+# guaranteed window ends, then every 20 min (USER 2026-12-09).
+PREEMPT_FIRST_AFTER_MIN = 115.0
+PREEMPT_EVERY_MIN = 20.0
+
+_RESTART_KEYS = {
+    "enabled",
+    "run_dir",
+    "checkpoint_first_after",
+    "checkpoint_every",
+    "stop_before_end",
+    "stop_after",
+    "stop_file",
+    "max_segments",
+    "min_start_minutes",
+}
+
+_STEP_ENDS_RE = re.compile(r"^STEP (\d+) ends", re.MULTILINE)
+_OPENPMD_ITER_RE = re.compile(r"^openpmd_(\d+)\.(?:h5|json|bp|bp4|bp5)$")
+_RUN_NAME_SANITIZE_RE = re.compile(r"[^A-Za-z0-9_.\-]+")
+
+
+class WarpxCheckpointed(Exception):
+    """The segment stopped at a checkpoint; re-run the same manifest to continue.
+
+    Raised from ``BaseWarpX.__call__``. Drivers that use
+    :func:`run_resumable` turn it into :data:`EXIT_CHECKPOINTED`; any other
+    driver sees it as an error (MLflow marks the run FAILED) whose message says
+    to re-run.
+    """
+
+    def __init__(self, run_dir: Path, step: int | None, reason: str):
+        self.run_dir = Path(run_dir)
+        self.step = step
+        self.reason = reason
+        super().__init__(
+            f"WarpX stopped at a checkpoint (step {step}, reason: {reason}); the simulation is not "
+            f"finished. Re-run the same manifest to resume from {self.run_dir}."
+        )
+
+
+# ---------------------------------------------------------------------------
+# configuration
+
+
+@dataclass(frozen=True)
+class RestartConfig:
+    """``warpx.restart`` manifest block. Times are in minutes."""
+
+    run_dir: str | None = None
+    checkpoint_first_after: float | None = None
+    checkpoint_every: float | None = None
+    stop_before_end: float = 5.0
+    stop_after: float | None = None
+    stop_file: str | None = None
+    max_segments: int = 50
+    min_start_minutes: float = 5.0
+    # Whether the checkpoint schedule was set explicitly (else QOS defaults).
+    schedule_explicit: bool = False
+
+    @classmethod
+    def from_warpx_cfg(cls, warpx_cfg: dict) -> RestartConfig | None:
+        block = warpx_cfg.get("restart")
+        if block is None or block is False:
+            return None
+        if block is True:
+            block = {}
+        if not isinstance(block, dict):
+            raise ValueError(f"warpx.restart must be a mapping, got {type(block).__name__}")
+        unknown = set(block) - _RESTART_KEYS
+        if unknown:
+            raise ValueError(f"Unknown warpx.restart keys: {sorted(unknown)} (allowed: {sorted(_RESTART_KEYS)})")
+        if not block.get("enabled", True):
+            return None
+
+        def _opt_float(key: str) -> float | None:
+            v = block.get(key)
+            if v is None:
+                return None
+            v = float(v)
+            if v <= 0:
+                raise ValueError(f"warpx.restart.{key} must be > 0 minutes (or null), got {v}")
+            return v
+
+        explicit = "checkpoint_first_after" in block or "checkpoint_every" in block
+        return cls(
+            run_dir=block.get("run_dir"),
+            checkpoint_first_after=_opt_float("checkpoint_first_after"),
+            checkpoint_every=_opt_float("checkpoint_every"),
+            stop_before_end=float(block.get("stop_before_end", 5.0)),
+            stop_after=_opt_float("stop_after"),
+            stop_file=block.get("stop_file"),
+            max_segments=int(block.get("max_segments", 50)),
+            min_start_minutes=float(block.get("min_start_minutes", 5.0)),
+            schedule_explicit=explicit,
+        )
+
+    def schedule_minutes(self, qos: str | None) -> tuple[float | None, float | None]:
+        """``(first_after, every)`` for this job: explicit values, else preempt defaults."""
+        if self.schedule_explicit:
+            return self.checkpoint_first_after, self.checkpoint_every
+        if qos and "preempt" in qos.lower():
+            return PREEMPT_FIRST_AFTER_MIN, PREEMPT_EVERY_MIN
+        return None, None
+
+
+def resolve_run_dir(cfg: dict, rcfg: RestartConfig) -> Path:
+    """The stable run directory: ``warpx.restart.run_dir``, else
+    ``<warpx.run_root>/<experiment>/<run name>`` (resolved against the cwd)."""
+    if rcfg.run_dir:
+        return Path(rcfg.run_dir).expanduser().resolve()
+    warpx_cfg = cfg.get("warpx", {})
+    ml = cfg.get("mlflow") or {}
+    exp, run = ml.get("experiment"), ml.get("run")
+    if not exp or not run:
+        raise ValueError("warpx.restart needs mlflow.experiment and mlflow.run (or warpx.restart.run_dir)")
+    root = Path(warpx_cfg.get("run_root", "./checkpoints")).expanduser().resolve()
+    return root / _RUN_NAME_SANITIZE_RE.sub("_", str(exp)) / _RUN_NAME_SANITIZE_RE.sub("_", str(run))
+
+
+# ---------------------------------------------------------------------------
+# deck preparation
+
+
+def _as_list(v: Any) -> list:
+    return [] if v is None else (list(v) if isinstance(v, list) else [v])
+
+
+def _is_number(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _signal_name(s: Any) -> str:
+    name = str(s).strip().upper()
+    return name[3:] if name.startswith("SIG") else name
+
+
+@dataclass(frozen=True)
+class PreparedDeck:
+    deck: _deck.Deck  # what WarpX runs
+    chk_diag: str
+    chk_prefix: str  # relative to the run dir, e.g. "restart/chk"
+    injected_chk: bool
+    notes: tuple[str, ...] = ()
+
+
+def prepare_deck(base: _deck.Deck) -> PreparedDeck:
+    """Validate a deck for restart mode and return the deck WarpX runs.
+
+    Raises ``ValueError`` for decks restart mode cannot run correctly.
+    """
+    deck: _deck.Deck = {k: (list(v) if isinstance(v, list) else v) for k, v in base.items()}
+    notes: list[str] = []
+    errors: list[str] = []
+
+    for key in END_KEYS:
+        if key in deck and not _is_number(deck[key]):
+            errors.append(f"{key} must be a literal number in restart mode (got {deck[key]!r})")
+    if not any(k in deck for k in END_KEYS):
+        errors.append("restart mode needs max_step or stop_time in the deck")
+    verbose = deck.get("warpx.verbose", 1)
+    if _is_number(verbose) and int(verbose) == 0:
+        errors.append("warpx.verbose = 0: restart mode reads WarpX's STEP lines; set warpx.verbose = 1")
+
+    names = [str(n) for n in _as_list(deck.get("diagnostics.diags_names"))]
+    fmt = {n: str(deck.get(f"{n}.format") or "plotfile").lower() for n in names}
+    dtype = {n: str(deck.get(f"{n}.diag_type") or "Full") for n in names}
+    chk = [n for n in names if fmt[n] == "checkpoint"]
+    has_scraping = any(dtype[n] == "BoundaryScraping" for n in names)
+
+    if len(chk) > 1:
+        errors.append(f"more than one checkpoint diagnostic ({chk}); restart mode needs exactly one")
+    if chk:
+        chk_name = chk[0]
+        chk_prefix = str(deck.get(f"{chk_name}.file_prefix") or f"diags/{chk_name}")
+        dlt = deck.get(f"{chk_name}.dump_last_timestep")
+        if dlt is not None and str(dlt).strip().lower() in ("0", "false"):
+            errors.append(f"{chk_name}.dump_last_timestep = 0: the checkpoint must be written on a stop signal")
+        intervals = str(deck.get(f"{chk_name}.intervals", "0")).strip()
+        if has_scraping and intervals not in ("0", "-1"):
+            errors.append(
+                f"{chk_name}.intervals = {intervals} with a BoundaryScraping diagnostic: step-cadence checkpoints "
+                "do not flush (or save) the scraping buffer, so a restart from one loses scraped particles. "
+                "Set the interval to 0 and use warpx.restart.checkpoint_every."
+            )
+        injected = False
+    else:
+        chk_name, chk_prefix, injected = DEFAULT_CHK_DIAG, DEFAULT_CHK_PREFIX, True
+        deck["diagnostics.diags_names"] = [*names, chk_name] if names else chk_name
+        deck[f"{chk_name}.diag_type"] = "Full"
+        deck[f"{chk_name}.format"] = "checkpoint"
+        deck[f"{chk_name}.intervals"] = 0
+        deck[f"{chk_name}.file_prefix"] = chk_prefix
+        deck[f"{chk_name}.file_min_digits"] = 9
+        deck[f"{chk_name}.dump_last_timestep"] = 1
+        notes.append(f"added checkpoint diagnostic {chk_name} -> {chk_prefix}<step> (signal-triggered only)")
+
+    for n in names:
+        if n in chk:
+            continue
+        if dtype[n] in ("BackTransformed", "TimeAveraged"):
+            errors.append(f"{n}: diag_type {dtype[n]} keeps state that WarpX checkpoints do not save")
+            continue
+        if dtype[n] == "BoundaryScraping":
+            continue  # keep dump_last_timestep: a stop flushes the scraping buffer
+        enc = str(deck.get(f"{n}.openpmd_encoding") or "f").strip().lower()
+        if fmt[n] == "openpmd" and enc in ("g", "v"):
+            errors.append(f"{n}.openpmd_encoding = {enc}: a restart recreates the single series file; use f")
+        dlt = deck.get(f"{n}.dump_last_timestep")
+        if dlt is None:
+            deck[f"{n}.dump_last_timestep"] = 0
+            notes.append(f"{n}.dump_last_timestep = 0 (no off-cadence dump at stops)")
+        elif str(dlt).strip().lower() not in ("0", "false"):
+            errors.append(
+                f"{n}.dump_last_timestep = {dlt}: every checkpoint stop would add an off-cadence dump; "
+                "remove it or set 0 (restart from the final checkpoint to recover a final-step dump)"
+            )
+
+    for rd in [str(n) for n in _as_list(deck.get("warpx.reduced_diags_names"))]:
+        if str(deck.get(f"{rd}.type")) == "FieldProbe" and str(deck.get(f"{rd}.integrate", 0)).strip() in ("1", "true"):
+            errors.append(f"{rd}: integrating FieldProbe state is not saved in checkpoints")
+
+    brk = [_signal_name(s) for s in _as_list(deck.get("warpx.break_signals"))]
+    ckp = [_signal_name(s) for s in _as_list(deck.get("warpx.checkpoint_signals"))]
+    for s in ("TERM", "USR1"):
+        if s not in brk:
+            brk.append(s)
+    if "USR2" not in ckp:
+        ckp.append("USR2")
+    both = sorted(set(brk) & set(ckp))
+    if both:
+        errors.append(f"signals {both} are in both warpx.break_signals and warpx.checkpoint_signals")
+    deck["warpx.break_signals"] = brk if len(brk) > 1 else brk[0]
+    deck["warpx.checkpoint_signals"] = ckp if len(ckp) > 1 else ckp[0]
+
+    if errors:
+        raise ValueError("WarpX deck is not restart-safe:\n  - " + "\n  - ".join(errors))
+    return PreparedDeck(deck=deck, chk_diag=chk_name, chk_prefix=chk_prefix, injected_chk=injected, notes=tuple(notes))
+
+
+def deck_end(deck: _deck.Deck) -> dict[str, float | int | None]:
+    return {k: deck.get(k) for k in END_KEYS}
+
+
+def compare_base_decks(old: _deck.Deck, new: _deck.Deck) -> bool:
+    """True when ``new`` extends ``old``; False when identical. Raises otherwise.
+
+    Only ``max_step`` / ``stop_time`` may differ, only upward, and a key may
+    not appear or disappear.
+    """
+    keys = set(old) | set(new)
+    diff = sorted(k for k in keys if old.get(k, _MISSING) != new.get(k, _MISSING))
+    if not diff:
+        return False
+    other = [k for k in diff if k not in END_KEYS]
+    if other:
+        shown = ", ".join(f"{k}: {old.get(k, '<absent>')!r} -> {new.get(k, '<absent>')!r}" for k in other[:12])
+        raise ValueError(
+            "The deck differs from the one this run directory was started with; restart mode only allows "
+            f"max_step / stop_time to increase. Differences: {shown}"
+        )
+    for k in diff:
+        if k not in old or k not in new:
+            raise ValueError(f"{k} was added or removed between segments; only increases are allowed")
+        if not (_is_number(new[k]) and _is_number(old[k]) and float(new[k]) > float(old[k])):
+            raise ValueError(f"{k} changed {old[k]!r} -> {new[k]!r}; only increases (run extensions) are allowed")
+    return True
+
+
+_MISSING = object()
+
+
+# ---------------------------------------------------------------------------
+# state file and lock
+
+
+def _now_iso() -> str:
+    return _dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _write_json_atomic(path: Path, data: Any) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True, default=str) + "\n")
+    os.replace(tmp, path)
+
+
+def load_state(run_dir: Path) -> dict | None:
+    p = Path(run_dir) / STATE_FILE
+    if not p.is_file():
+        return None
+    return json.loads(p.read_text())
+
+
+def save_state(run_dir: Path, state: dict) -> None:
+    _write_json_atomic(Path(run_dir) / STATE_FILE, state)
+
+
+def _job_identity() -> dict:
+    return {
+        "job_id": os.environ.get("SLURM_JOB_ID"),
+        "restart_count": int(os.environ.get("SLURM_RESTART_COUNT", "0") or 0),
+        "host": socket.gethostname(),
+        "pid": os.getpid(),
+        "time": _now_iso(),
+    }
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _slurm_job_active(job_id: str) -> bool | None:
+    """True/False from squeue; None when squeue is unavailable."""
+    if shutil.which("squeue") is None:
+        return None
+    try:
+        out = subprocess.run(
+            ["squeue", "-h", "-j", str(job_id), "-o", "%T"], capture_output=True, text=True, timeout=60
+        ).stdout.strip()
+    except Exception:
+        return None
+    return out in {"RUNNING", "COMPLETING", "CONFIGURING", "SUSPENDED", "RESIZING", "STAGE_OUT"}
+
+
+def _lock_is_stale(holder: dict, me: dict) -> bool:
+    same_host = holder.get("host") == me["host"]
+    hjob = holder.get("job_id")
+    if hjob and hjob == me["job_id"]:
+        # Same Slurm job: a requeued incarnation has a higher restart count.
+        if int(holder.get("restart_count", 0)) < me["restart_count"]:
+            return True
+        return same_host and not _pid_alive(holder.get("pid", -1))
+    if hjob:
+        active = _slurm_job_active(hjob)
+        if active is not None:
+            return not active
+    return same_host and not _pid_alive(holder.get("pid", -1))
+
+
+def acquire_lock(run_dir: Path) -> dict:
+    """Exclusive per-run-directory lock (``O_EXCL`` file). Stale locks — the
+    holder's Slurm job is gone, an earlier incarnation of this requeued job,
+    or a dead process on this host — are replaced; a live holder raises."""
+    p = Path(run_dir) / LOCK_FILE
+    me = _job_identity()
+    for _ in range(3):
+        try:
+            fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            try:
+                holder = json.loads(p.read_text())
+            except Exception:
+                holder = {}
+            if _lock_is_stale(holder, me):
+                print(f"[restart] removing stale lock held by {holder}")
+                p.unlink(missing_ok=True)
+                continue
+            raise RuntimeError(
+                f"Run directory {run_dir} is locked by {holder} (still running). If that is wrong, remove {p}."
+            ) from None
+        with os.fdopen(fd, "w") as fh:
+            json.dump(me, fh)
+        return me
+    raise RuntimeError(f"Could not acquire {p}")
+
+
+def release_lock(run_dir: Path) -> None:
+    p = Path(run_dir) / LOCK_FILE
+    try:
+        holder = json.loads(p.read_text())
+    except Exception:
+        return
+    if holder.get("pid") == os.getpid() and holder.get("host") == socket.gethostname():
+        p.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------------------
+# checkpoints
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    path: Path
+    step: int
+
+
+@dataclass(frozen=True)
+class CheckpointHeader:
+    nlevels: int
+    istep: int
+    t_new: float
+    dt: float
+
+
+def read_checkpoint_header(path: Path) -> CheckpointHeader:
+    """Parse ``WarpXHeader``: title, nlevels, istep, nsubsteps, t_new, t_old, dt
+    (``FlushFormatPlotfile::WriteWarpXHeader`` at WarpX 72280884a)."""
+    lines = (Path(path) / "WarpXHeader").read_text().splitlines()
+    if len(lines) < 7 or not lines[0].startswith("Checkpoint version"):
+        raise ValueError(f"{path}/WarpXHeader is truncated or not a WarpX checkpoint header")
+    return CheckpointHeader(
+        nlevels=int(lines[1].split()[0]),
+        istep=int(lines[2].split()[0]),
+        t_new=float(lines[4].split()[0]),
+        dt=float(lines[6].split()[0]),
+    )
+
+
+def list_checkpoints(run_dir: Path, chk_prefix: str) -> list[Checkpoint]:
+    """Checkpoint directories ``<prefix><digits>``, oldest first (excludes
+    ``*.incomplete`` and AMReX's ``*.old.*`` renames)."""
+    prefix = Path(run_dir) / chk_prefix
+    if not prefix.parent.is_dir():
+        return []
+    rx = re.compile(rf"^{re.escape(prefix.name)}(\d+)$")
+    out = []
+    for e in prefix.parent.iterdir():
+        m = rx.match(e.name)
+        if m and e.is_dir():
+            out.append(Checkpoint(e, int(m.group(1))))
+    return sorted(out, key=lambda c: c.step)
+
+
+def checkpoint_payload_complete(chk: Checkpoint) -> bool:
+    """Header parses and every level's ``DM`` file exists. WarpX writes the
+    DistributionMapping files after all field MultiFabs and particles
+    (``FlushFormatCheckpoint::WriteToFile``)."""
+    try:
+        hdr = read_checkpoint_header(chk.path)
+    except Exception:
+        return False
+    if hdr.istep != chk.step:
+        return False
+    return all((chk.path / f"Level_{lev}" / "DM").is_file() for lev in range(hdr.nlevels))
+
+
+def max_step_printed(text: str) -> int:
+    best = -1
+    for m in _STEP_ENDS_RE.finditer(text):
+        best = max(best, int(m.group(1)))
+    return best
+
+
+def is_trusted(
+    chk: Checkpoint, newer: list[Checkpoint], *, exited_cleanly: bool, step_printed: int, trusted: set[int]
+) -> bool:
+    """Complete payload plus evidence that WarpX finished the write."""
+    if not checkpoint_payload_complete(chk):
+        return False
+    if chk.step in trusted or exited_cleanly or step_printed > chk.step:
+        return True
+    # WarpX writes checkpoints one after another, so starting a newer one
+    # means this one was finished.
+    return any((c.path / "WarpXHeader").is_file() for c in newer)
+
+
+def classify_checkpoints(
+    run_dir: Path, chk_prefix: str, *, exited_cleanly: bool, step_printed: int, trusted: set[int]
+) -> tuple[list[Checkpoint], list[Checkpoint]]:
+    """``(trusted, untrusted)``, both oldest first."""
+    chks = list_checkpoints(run_dir, chk_prefix)
+    good, bad = [], []
+    for i, c in enumerate(chks):
+        ok = is_trusted(c, chks[i + 1 :], exited_cleanly=exited_cleanly, step_printed=step_printed, trusted=trusted)
+        (good if ok else bad).append(c)
+    return good, bad
+
+
+def prune_checkpoints(run_dir: Path, chk_prefix: str, trusted: list[Checkpoint]) -> list[str]:
+    """Delete every trusted checkpoint but the newest, and AMReX ``*.old.*``
+    renames of checkpoint directories. Returns the removed paths."""
+    removed = []
+    for c in trusted[:-1]:
+        shutil.rmtree(c.path, ignore_errors=True)
+        removed.append(str(c.path))
+    prefix = Path(run_dir) / chk_prefix
+    if prefix.parent.is_dir() and trusted:
+        rx = re.compile(rf"^{re.escape(prefix.name)}\d+\.old\.")
+        for e in prefix.parent.iterdir():
+            if rx.match(e.name) and e.is_dir():
+                shutil.rmtree(e, ignore_errors=True)
+                removed.append(str(e))
+    return removed
+
+
+# ---------------------------------------------------------------------------
+# rewinding outputs to a checkpoint step
+
+
+def _full_diags(deck: _deck.Deck) -> list[tuple[str, str, str]]:
+    """``(name, format, file_prefix)`` of every non-checkpoint full-type diagnostic."""
+    out = []
+    for n in [str(x) for x in _as_list(deck.get("diagnostics.diags_names"))]:
+        fmt = str(deck.get(f"{n}.format") or "plotfile").lower()
+        if fmt == "checkpoint":
+            continue
+        out.append((n, fmt, str(deck.get(f"{n}.file_prefix") or f"diags/{n}")))
+    return out
+
+
+def _reduced_outputs(deck: _deck.Deck, run_dir: Path) -> list[tuple[Path, Path]]:
+    default_path = str(deck.get("reduced_diags.path") or "diags/reducedfiles")
+    default_ext = str(deck.get("reduced_diags.extension") or "txt")
+    out = []
+    for name in [str(x) for x in _as_list(deck.get("warpx.reduced_diags_names"))]:
+        base = run_dir / str(deck.get(f"{name}.path") or default_path)
+        ext = str(deck.get(f"{name}.extension") or default_ext)
+        out.append((base / f"{name}.{ext}", base / name))
+    return out
+
+
+def _move_aside(src: Path, run_dir: Path, dest_root: Path) -> None:
+    dst = dest_root / src.relative_to(run_dir)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        dst = dst.with_name(f"{dst.name}.{int(time.time())}")
+    os.replace(src, dst)
+
+
+def truncate_table(path: Path, step: int, removed_to: Path | None = None) -> int:
+    """Keep header lines and complete rows with ``step_column <= step``.
+    Returns the number of rows removed (they are appended to ``removed_to``)."""
+    text = path.read_text(errors="replace")
+    keep, removed = [], []
+    for ln in text.splitlines(keepends=True):
+        if not ln.endswith("\n"):
+            removed.append(ln + "\n")  # partial last row of a killed writer
+            continue
+        s = ln.strip()
+        if not s:
+            continue
+        tok = s.split()[0]
+        if s.startswith("#") or tok.startswith("["):
+            keep.append(ln)
+            continue
+        try:
+            row_step = int(float(tok))
+        except ValueError:
+            removed.append(ln)
+            continue
+        (keep if row_step <= step else removed).append(ln)
+    if removed:
+        tmp = path.with_name(f".{path.name}.rewind.tmp")
+        tmp.write_text("".join(keep))
+        os.replace(tmp, path)
+        if removed_to is not None:
+            removed_to.parent.mkdir(parents=True, exist_ok=True)
+            with removed_to.open("a") as fh:
+                fh.writelines(removed)
+    return len(removed)
+
+
+def rewind_outputs(run_dir: Path, deck: _deck.Deck, step: int, dest_root: Path) -> dict[str, int]:
+    """Move outputs written after ``step`` into ``dest_root`` (same relative
+    layout) and truncate reduced tables to rows ``<= step``. All WarpX outputs
+    are labelled with the step count after the step that wrote them, so
+    ``label > step`` is exactly what a restart from checkpoint ``step`` replays.
+    ``step = -1`` clears everything (a fresh start)."""
+    run_dir = Path(run_dir)
+    moved = rows = 0
+    for _name, fmt, prefix_s in _full_diags(deck):
+        prefix = run_dir / prefix_s
+        if prefix.is_dir():  # openPMD series directory
+            for e in sorted(prefix.iterdir()):
+                m = _OPENPMD_ITER_RE.match(e.name)
+                if m and int(m.group(1)) > step:
+                    _move_aside(e, run_dir, dest_root)
+                    moved += 1
+        if fmt == "plotfile" and prefix.parent.is_dir():
+            for e in sorted(prefix.parent.iterdir()):
+                suffix = e.name[len(prefix.name) :]
+                if e.name.startswith(prefix.name) and suffix.isdigit() and int(suffix) > step:
+                    _move_aside(e, run_dir, dest_root)
+                    moved += 1
+    for table, h5dir in _reduced_outputs(deck, run_dir):
+        if table.is_file():
+            rows += truncate_table(table, step, dest_root / table.relative_to(run_dir).with_suffix(".removed-rows"))
+        if h5dir.is_dir():
+            for e in sorted(h5dir.iterdir()):
+                m = _OPENPMD_ITER_RE.match(e.name)
+                if m and int(m.group(1)) > step:
+                    _move_aside(e, run_dir, dest_root)
+                    moved += 1
+    return {"moved": moved, "rows_removed": rows}
+
+
+# ---------------------------------------------------------------------------
+# job timing and the in-run monitor
+
+
+def _parse_slurm_time(s: str) -> float | None:
+    s = s.strip()
+    if not s or s in ("N/A", "Unknown", "NONE"):
+        return None
+    try:
+        return _dt.datetime.fromisoformat(s).timestamp()
+    except ValueError:
+        return None
+
+
+def slurm_job_times() -> tuple[float | None, float | None]:
+    """``(start, end)`` epoch seconds of the current Slurm job, else ``(None, None)``."""
+    job = os.environ.get("SLURM_JOB_ID")
+    if not job or shutil.which("squeue") is None:
+        return None, None
+    try:
+        out = subprocess.run(
+            ["squeue", "-h", "-j", job, "-o", "%S|%e"], capture_output=True, text=True, timeout=60
+        ).stdout.strip()
+    except Exception:
+        return None, None
+    if "|" not in out:
+        return None, None
+    start, end = out.split("|", 1)
+    return _parse_slurm_time(start), _parse_slurm_time(end)
+
+
+def checkpoint_times(job_start: float, first_after: float | None, every: float | None, until: float) -> list[float]:
+    """Absolute times (epoch s) of the scheduled checkpoints within ``until``."""
+    if first_after is None and every is None:
+        return []
+    t = job_start + 60.0 * (first_after if first_after is not None else every)
+    out = []
+    while t < until and len(out) < 100000:
+        out.append(t)
+        if not every:
+            break
+        t += 60.0 * every
+    return out
+
+
+@dataclass
+class SegmentMonitor:
+    """Runs beside WarpX: sends the scheduled checkpoint signal, the stop
+    signal on the stop file / job end, and prunes old checkpoints.
+
+    Signals are held until WarpX has installed its handlers (first ``STEP``
+    line, or "restart from checkpoint"): before that ``SIGUSR1/2`` would kill it.
+    """
+
+    run_dir: Path
+    chk_prefix: str
+    schedule: list[float]
+    stop_at: float | None
+    stop_file: Path | None
+    trusted_steps: set[int]
+    poll: float = 2.0
+    prune_every: float = 15.0
+    min_gap_before_stop: float = 120.0
+    # results
+    stop_reason: str | None = None
+    signals_sent: list[tuple[str, str]] = field(default_factory=list)
+    pruned: list[str] = field(default_factory=list)
+    step_printed: int = -1
+
+    def __post_init__(self) -> None:
+        self._ready = threading.Event()
+        self._done = threading.Event()
+        self._proc: subprocess.Popen | None = None
+        self._thread: threading.Thread | None = None
+        self._next = 0
+
+    # runner hooks ------------------------------------------------------
+    def on_stdout_line(self, line: str) -> None:
+        if line.startswith("STEP "):
+            self._ready.set()
+            m = _STEP_ENDS_RE.match(line)
+            if m:
+                self.step_printed = max(self.step_printed, int(m.group(1)))
+        elif "restart from checkpoint" in line:
+            self._ready.set()
+
+    def start(self, proc: subprocess.Popen) -> None:
+        self._proc = proc
+        self._thread = threading.Thread(target=self._loop, name="warpx-restart-monitor", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._done.set()
+        if self._thread is not None:
+            self._thread.join(timeout=30)
+
+    # internals ---------------------------------------------------------
+    def _send(self, sig: signal.Signals, why: str) -> None:
+        if self._proc is None or self._proc.poll() is not None:
+            return
+        try:
+            self._proc.send_signal(sig)
+            self.signals_sent.append((sig.name, why))
+            print(f"[restart] sent {sig.name} to WarpX ({why})", flush=True)
+        except ProcessLookupError:
+            pass
+
+    def _stop_requested(self, now: float) -> str | None:
+        if self.stop_file is not None and self.stop_file.exists():
+            return "stop_file"
+        if self.stop_at is not None and now >= self.stop_at:
+            return "walltime"
+        return None
+
+    def _prune(self) -> None:
+        try:
+            good, _bad = classify_checkpoints(
+                self.run_dir,
+                self.chk_prefix,
+                exited_cleanly=False,
+                step_printed=self.step_printed,
+                trusted=self.trusted_steps,
+            )
+            self.trusted_steps.update(c.step for c in good)
+            self.pruned.extend(prune_checkpoints(self.run_dir, self.chk_prefix, good))
+        except Exception as e:  # never let housekeeping kill the run
+            print(f"[restart] checkpoint pruning skipped: {e}", flush=True)
+
+    def _loop(self) -> None:
+        last_prune = time.time()
+        while not self._done.wait(self.poll):
+            now = time.time()
+            if self.stop_reason is None:
+                reason = self._stop_requested(now)
+                if reason is not None and self._ready.is_set():
+                    self.stop_reason = reason
+                    self._send(STOP_SIGNAL, reason)
+            if self.stop_reason is None and self._ready.is_set():
+                while self._next < len(self.schedule) and self.schedule[self._next] <= now:
+                    self._next += 1
+                    if self.stop_at is None or self.stop_at - now > self.min_gap_before_stop:
+                        self._send(CHECKPOINT_SIGNAL, "schedule")
+            if now - last_prune >= self.prune_every:
+                last_prune = now
+                self._prune()
+
+
+# ---------------------------------------------------------------------------
+# one simulation's restart context (used by BaseWarpX)
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+@dataclass
+class RestartContext:
+    """Per-module restart state, built in ``BaseWarpX.__init__``."""
+
+    cfg: dict
+    rcfg: RestartConfig
+    run_dir: Path
+    base_deck: _deck.Deck
+    prepared: PreparedDeck
+    leg: int  # 1-based run-extension index
+    extending: bool
+    manifest: dict
+
+    @classmethod
+    def build(cls, cfg: dict, rcfg: RestartConfig, base_deck: _deck.Deck, manifest: dict) -> RestartContext:
+        run_dir = resolve_run_dir(cfg, rcfg)
+        prepared = prepare_deck(base_deck)
+        state = load_state(run_dir)
+        leg, extending = 1, False
+        if state is not None:
+            ml = cfg.get("mlflow") or {}
+            if state.get("experiment") != ml.get("experiment"):
+                raise ValueError(
+                    f"{run_dir} belongs to experiment {state.get('experiment')!r}, not {ml.get('experiment')!r}"
+                )
+            old_base = _deck.parse_deck_file(run_dir / BASE_DECK_FILE)
+            extending = compare_base_decks(old_base, base_deck)
+            legs = state.get("legs") or [deck_end(old_base)]
+            leg = len(legs) + (1 if extending else 0)
+        return cls(cfg, rcfg, run_dir, base_deck, prepared, leg, extending, manifest)
+
+    # -- MLflow param naming ---------------------------------------------
+    def indexed(self, key: str) -> str:
+        return f"{key}_{self.leg}"
+
+    # -- the segment -----------------------------------------------------
+    def run_segment(self, launch) -> dict:
+        """Run (or skip to post-processing) one segment.
+
+        ``launch(extra_args, monitor, log_banner)`` runs WarpX in the run
+        directory and returns the runner's result dict.
+        """
+        from adept import patched_mlflow as mlflow
+
+        run_dir = self.run_dir
+        run_dir.mkdir(parents=True, exist_ok=True)
+        acquire_lock(run_dir)
+        try:
+            return self._run_segment_locked(launch, mlflow)
+        except BaseException:
+            release_lock(run_dir)
+            raise
+
+    def _run_segment_locked(self, launch, mlflow) -> dict:
+        run_dir, rcfg = self.run_dir, self.rcfg
+        active = mlflow.active_run()
+        active_id = active.info.run_id if active is not None else None
+        state = load_state(run_dir)
+        if state is None:
+            state = {
+                "version": 1,
+                "experiment": (self.cfg.get("mlflow") or {}).get("experiment"),
+                "run_name": (self.cfg.get("mlflow") or {}).get("run"),
+                "mlflow_run_id": active_id,
+                "status": "new",
+                "legs": [deck_end(self.base_deck)],
+                "trusted_checkpoints": [],
+                "segments": [],
+                "created": _now_iso(),
+            }
+            (run_dir / BASE_DECK_FILE).write_text(_deck.render_deck(self.base_deck))
+        elif state.get("mlflow_run_id") and active_id and state["mlflow_run_id"] != active_id:
+            raise RuntimeError(
+                f"{run_dir} belongs to MLflow run {state['mlflow_run_id']}, but this process is logging to "
+                f"{active_id}. Resume with adept.warpx.restart.run_resumable (or "
+                f"ergoExo(mlflow_run_id={state['mlflow_run_id']!r})) instead of starting a new MLflow run."
+            )
+        elif not state.get("mlflow_run_id"):
+            state["mlflow_run_id"] = active_id
+
+        if self.extending:
+            state["legs"].append(deck_end(self.base_deck))
+            (run_dir / BASE_DECK_FILE).write_text(_deck.render_deck(self.base_deck))
+            state["status"] = "checkpointed"
+            print(f"[restart] extending the run: leg {len(state['legs'])}, end {deck_end(self.base_deck)}")
+        elif state.get("status") == "complete":
+            raise RuntimeError(
+                f"{run_dir} is already complete (MLflow run {state.get('mlflow_run_id')}). Raise max_step/stop_time "
+                "to extend it, or choose a new run name / warpx.restart.run_dir to start over."
+            )
+
+        (run_dir / "inputs").write_text(_deck.render_deck(self.prepared.deck))
+        self._finish_unrecorded_segment(state)
+        self._retry_uploads(state, mlflow)
+
+        trusted = set(state.get("trusted_checkpoints", []))
+        last = state["segments"][-1] if state["segments"] else None
+        good, bad = classify_checkpoints(
+            run_dir,
+            self.prepared.chk_prefix,
+            exited_cleanly=bool(last and last.get("exit_code") == 0),
+            step_printed=self._segment_step_printed(last),
+            trusted=trusted,
+        )
+        for c in bad:
+            dst = c.path.with_name(c.path.name + ".incomplete")
+            os.replace(c.path, dst)
+            print(f"[restart] {c.path.name}: incomplete checkpoint, renamed to {dst.name} (not used)")
+        state["trusted_checkpoints"] = sorted(c.step for c in good)
+        source = good[-1] if good else None
+        prune_checkpoints(run_dir, self.prepared.chk_prefix, good)
+
+        if source is not None:
+            hdr = read_checkpoint_header(source.path)
+            if self._end_reached(hdr):
+                state["status"] = "simulated"
+                save_state(run_dir, state)
+                print(f"[restart] {source.path.name} is at the end of the simulation; post-processing only")
+                return self._result(state, None, hdr)
+        if state.get("status") == "simulated" and not self.extending:
+            save_state(run_dir, state)
+            return self._result(state, None, None)
+
+        # -- guards before spending the allocation ---------------------------
+        job_start, job_end = slurm_job_times()
+        seg_start = time.time()
+        stop_at = None
+        if job_end is not None:
+            stop_at = job_end - 60.0 * rcfg.stop_before_end
+        if rcfg.stop_after is not None:
+            t = seg_start + 60.0 * rcfg.stop_after
+            stop_at = t if stop_at is None else min(stop_at, t)
+        stop_file = rcfg.stop_file or os.environ.get(STOP_FILE_ENV)
+        stop_path = Path(stop_file) if stop_file else None
+        if stop_path is not None and stop_path.exists():
+            save_state(run_dir, state)
+            raise WarpxCheckpointed(run_dir, source.step if source else None, "stop requested before start")
+        if stop_at is not None and stop_at - seg_start < 60.0 * rcfg.min_start_minutes:
+            save_state(run_dir, state)
+            raise WarpxCheckpointed(run_dir, source.step if source else None, "not enough time left to start")
+        if len(state["segments"]) >= rcfg.max_segments:
+            raise RuntimeError(f"{run_dir}: max_segments = {rcfg.max_segments} reached without finishing")
+
+        # -- rewind and launch -----------------------------------------------
+        k = len(state["segments"]) + 1
+        restart_step = source.step if source is not None else -1
+        rew = rewind_outputs(run_dir, self.prepared.deck, restart_step, run_dir / REWOUND_DIR / f"segment-{k:03d}")
+        if rew["moved"] or rew["rows_removed"]:
+            print(f"[restart] rewound outputs to step {restart_step}: {rew}")
+        first_after, every = rcfg.schedule_minutes(os.environ.get("SLURM_JOB_QOS"))
+        schedule = checkpoint_times(job_start or seg_start, first_after, every, stop_at or float("inf"))
+        log = run_dir / "stdout.log"
+        seg = {
+            "index": k,
+            "leg": len(state["legs"]),
+            **{f"slurm_{kk}": vv for kk, vv in _job_identity().items()},
+            "qos": os.environ.get("SLURM_JOB_QOS"),
+            "started": _now_iso(),
+            "restart_from": str(source.path.relative_to(run_dir)) if source else None,
+            "restart_step": source.step if source else None,
+            "stop_at": _dt.datetime.fromtimestamp(stop_at).astimezone().isoformat() if stop_at else None,
+            "checkpoint_schedule": [_dt.datetime.fromtimestamp(t).astimezone().isoformat() for t in schedule[:50]],
+            "rewound": rew,
+            "log_offset": log.stat().st_size if log.is_file() else 0,
+            "uploaded_start": False,
+            "uploaded_end": False,
+        }
+        state["segments"].append(seg)
+        state["status"] = "running"
+        save_state(run_dir, state)
+        self._write_segment_files(seg, end=False)
+        self._upload_segment(state, seg, mlflow, end=False)
+
+        monitor = SegmentMonitor(
+            run_dir=run_dir,
+            chk_prefix=self.prepared.chk_prefix,
+            schedule=schedule,
+            stop_at=stop_at,
+            stop_file=stop_path,
+            trusted_steps=set(state["trusted_checkpoints"]),
+            poll=float(os.environ.get(POLL_ENV, 2.0)),
+            prune_every=7.5 * float(os.environ.get(POLL_ENV, 2.0)),
+        )
+        extra_args = [f"amr.restart={source.path.relative_to(run_dir)}"] if source is not None else []
+        banner = (
+            f"##### adept-warpx segment {k} job={seg['slurm_job_id']} restart_count={seg['slurm_restart_count']} "
+            f"restart_from={seg['restart_from']} started={seg['started']}"
+        )
+        result = launch(extra_args, monitor, banner)
+        return self._finish_segment(state, seg, result, monitor, mlflow)
+
+    def _finish_segment(self, state: dict, seg: dict, result: dict, monitor: SegmentMonitor, mlflow) -> dict:
+        run_dir = self.run_dir
+        rc = int(result["exit_code"])
+        good, bad = classify_checkpoints(
+            run_dir,
+            self.prepared.chk_prefix,
+            exited_cleanly=(rc == 0),
+            step_printed=monitor.step_printed,
+            trusted=set(monitor.trusted_steps),
+        )
+        state["trusted_checkpoints"] = sorted(c.step for c in good)
+        newest = good[-1] if good else None
+        hdr = read_checkpoint_header(newest.path) if newest is not None else None
+        progressed = newest is not None and (seg["restart_step"] is None or newest.step > seg["restart_step"])
+        end_reached = hdr is not None and self._end_reached(hdr)
+        stop_seen = monitor.stop_reason is not None or rc < 0 or rc > 128
+        seg.update(
+            {
+                "ended": _now_iso(),
+                "exit_code": rc,
+                "wall_time": float(result["wall_time"]),
+                "end_step": newest.step if newest else None,
+                "step_printed": monitor.step_printed,
+                "stop_reason": monitor.stop_reason,
+                "signals_sent": monitor.signals_sent,
+                "pruned": len(monitor.pruned),
+                "untrusted_checkpoints": [c.path.name for c in bad],
+            }
+        )
+        if end_reached:
+            if rc != 0:
+                print(f"[restart] WARNING: WarpX exited {rc} after writing its final checkpoint; treating as finished")
+            seg["reason"] = "finished"
+            state["status"] = "simulated"
+        elif progressed and (rc == 0 or stop_seen):
+            seg["reason"] = monitor.stop_reason or ("signal" if rc == 0 else f"killed ({rc})")
+            state["status"] = "checkpointed"
+        else:
+            seg["reason"] = "failed"
+            state["status"] = "failed" if not progressed else "checkpointed"
+        prune_checkpoints(run_dir, self.prepared.chk_prefix, good)
+        save_state(run_dir, state)
+        self._write_segment_files(seg, end=True)
+        self._upload_segment(state, seg, mlflow, end=True)
+        self._log_segment_metrics(seg, mlflow)
+
+        if state["status"] == "simulated":
+            return self._result(state, result, hdr)
+        # run_segment releases the lock when this raises
+        if seg["reason"] == "failed":
+            detail = "no new complete checkpoint" if not progressed else "a crash without a stop request"
+            raise RuntimeError(
+                f"WarpX exited with status {rc} in segment {seg['index']} ({detail}). Logs: {run_dir}/stdout.log, "
+                f"stderr.log. The run directory is resumable: re-run the manifest after fixing the cause."
+            )
+        raise WarpxCheckpointed(run_dir, newest.step if newest else None, seg["reason"])
+
+    # -- helpers ---------------------------------------------------------
+    def _end_reached(self, hdr: CheckpointHeader) -> bool:
+        end = deck_end(self.base_deck)
+        if end["max_step"] is not None and hdr.istep >= int(end["max_step"]):
+            return True
+        return end["stop_time"] is not None and hdr.t_new >= float(end["stop_time"]) - 1.0e-3 * hdr.dt
+
+    def _segment_step_printed(self, seg: dict | None) -> int:
+        if not seg:
+            return -1
+        log = self.run_dir / "stdout.log"
+        if not log.is_file():
+            return -1
+        with log.open("rb") as fh:
+            fh.seek(int(seg.get("log_offset", 0)))
+            return max_step_printed(fh.read().decode("utf-8", errors="replace"))
+
+    def _finish_unrecorded_segment(self, state: dict) -> None:
+        """A segment without an ``ended`` record was killed with its driver."""
+        if state["segments"] and "ended" not in state["segments"][-1]:
+            seg = state["segments"][-1]
+            seg.update({"ended": None, "exit_code": None, "reason": "killed (driver did not finish)"})
+            seg["step_printed"] = self._segment_step_printed(seg)
+            self._write_segment_files(seg, end=True)
+
+    def _segment_dir(self, seg: dict) -> Path:
+        return self.run_dir / SEGMENTS_DIR / f"{int(seg['index']):03d}"
+
+    def _write_segment_files(self, seg: dict, *, end: bool) -> None:
+        import yaml
+
+        d = self._segment_dir(seg)
+        d.mkdir(parents=True, exist_ok=True)
+        if not end:
+            shutil.copy(self.run_dir / "inputs", d / "inputs")
+            (d / "config.yaml").write_text(yaml.safe_dump(self.manifest, sort_keys=False))
+        else:
+            used = self.run_dir / str(self.prepared.deck.get("warpx.used_inputs_file") or "warpx_used_inputs")
+            if used.is_file():
+                shutil.copy(used, d / "warpx_used_inputs")
+        _write_json_atomic(d / "job.json", seg)
+
+    def _upload_segment(self, state: dict, seg: dict, mlflow, *, end: bool) -> None:
+        key = "uploaded_end" if end else "uploaded_start"
+        if mlflow.active_run() is None:
+            return
+        try:
+            mlflow.log_artifacts(str(self._segment_dir(seg)), artifact_path=f"{SEGMENTS_DIR}/{int(seg['index']):03d}")
+            seg[key] = True
+        except Exception as e:
+            print(f"[restart] WARNING: uploading segment {seg['index']} files failed ({e}); retrying next segment")
+        save_state(self.run_dir, state)
+
+    def _retry_uploads(self, state: dict, mlflow) -> None:
+        for seg in state["segments"]:
+            if not seg.get("uploaded_end") or not seg.get("uploaded_start"):
+                self._upload_segment(state, seg, mlflow, end=True)
+                if seg.get("uploaded_end"):
+                    seg["uploaded_start"] = True
+        save_state(self.run_dir, state)
+
+    def _log_segment_metrics(self, seg: dict, mlflow) -> None:
+        if mlflow.active_run() is None:
+            return
+        try:
+            k = int(seg["index"])
+            metrics = {"restart_segment_wall_time_s": float(seg.get("wall_time") or 0.0)}
+            if seg.get("end_step") is not None:
+                metrics["restart_segment_end_step"] = float(seg["end_step"])
+            mlflow.log_metrics(metrics, step=k)
+            mlflow.set_tags({"warpx.restart.run_dir": str(self.run_dir), "warpx.restart.segments": str(k)})
+        except Exception as e:
+            print(f"[restart] WARNING: segment metrics not logged: {e}")
+
+    def _result(self, state: dict, result: dict | None, hdr: CheckpointHeader | None) -> dict:
+        segs = state["segments"]
+        wall_total = sum(float(s.get("wall_time") or 0.0) for s in segs)
+        end = deck_end(self.base_deck)
+        planned = None
+        if end["max_step"] is not None:
+            planned = int(end["max_step"])
+        elif end["stop_time"] is not None and hdr is not None and hdr.dt > 0:
+            planned = round(float(end["stop_time"]) / hdr.dt)
+        out = (
+            dict(result)
+            if result is not None
+            else {
+                "run_dir": self.run_dir,
+                "exit_code": segs[-1].get("exit_code", 0) if segs else 0,
+                "crashed": False,
+                "wall_time": 0.0,
+                "cmd": [],
+            }
+        )
+        out["restart"] = {
+            "segments": len(segs),
+            "wall_time_total": wall_total,
+            "final_step": hdr.istep if hdr is not None else None,
+            "planned_steps": planned,
+            "leg": len(state["legs"]),
+        }
+        return out
+
+    def mark_postprocessed(self) -> None:
+        release_lock(self.run_dir)
+
+
+# ---------------------------------------------------------------------------
+# driver helper
+
+
+@dataclass(frozen=True)
+class ResumeResult:
+    status: str  # "complete" | "checkpointed"
+    mlflow_run_id: str
+    exit_code: int
+    run_dir: Path | None = None
+    detail: str = ""
+
+
+def stored_mlflow_run_id(cfg: dict) -> str | None:
+    """The MLflow run id recorded in the run directory, if this manifest has
+    restart mode on and a previous segment ran."""
+    rcfg = RestartConfig.from_warpx_cfg(cfg.get("warpx", {}))
+    if rcfg is None:
+        return None
+    state = load_state(resolve_run_dir(cfg, rcfg))
+    return None if state is None else state.get("mlflow_run_id")
+
+
+def run_resumable(cfg: dict, adept_module=None, **exo_kwargs) -> ResumeResult:
+    """Run one segment of a restartable WarpX simulation through ``ergoExo``.
+
+    Resumes the MLflow run stored in the run directory (one MLflow run per
+    simulation). Returns ``status="checkpointed"`` with
+    ``exit_code=EXIT_CHECKPOINTED`` when the segment stopped at a checkpoint —
+    the MLflow run is then marked KILLED and tagged
+    ``warpx.restart.state=checkpointed`` — or ``status="complete"`` after
+    post-processing. Errors propagate.
+    """
+    from adept import ergoExo
+    from adept import patched_mlflow as mlflow
+
+    run_id = stored_mlflow_run_id(cfg)
+    exo = ergoExo(mlflow_run_id=run_id, **exo_kwargs)
+    modules = exo.setup(cfg=cfg, adept_module=adept_module)
+    run_dir = getattr(getattr(exo.adept_module, "restart", None), "run_dir", None)
+    client = mlflow.tracking.MlflowClient()
+    try:
+        exo(modules)
+    except WarpxCheckpointed as e:
+        with contextlib.suppress(Exception):
+            client.set_tag(exo.mlflow_run_id, "warpx.restart.state", "checkpointed")
+            client.set_terminated(exo.mlflow_run_id, "KILLED")
+        print(f"[restart] {e}")
+        return ResumeResult("checkpointed", exo.mlflow_run_id, EXIT_CHECKPOINTED, e.run_dir, e.reason)
+    if run_dir is not None:
+        state = load_state(run_dir)
+        if state is not None:
+            state["status"] = "complete"
+            state["completed"] = _now_iso()
+            save_state(run_dir, state)
+    with contextlib.suppress(Exception):
+        client.set_tag(exo.mlflow_run_id, "warpx.restart.state", "complete")
+    return ResumeResult("complete", exo.mlflow_run_id, 0, run_dir)
+
+
+def iter_segments(run_dir: Path) -> Iterator[dict]:
+    state = load_state(run_dir) or {}
+    yield from state.get("segments", [])

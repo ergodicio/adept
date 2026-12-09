@@ -1,0 +1,414 @@
+"""Checkpoint/restart mode of the WarpX wrapper (adept.warpx.restart).
+
+End-to-end tests drive ``run_resumable`` -> ``ergoExo`` -> ``BaseWarpX`` with
+``fake_warpx.py`` standing in for the binary and a throwaway SQLite MLflow
+store, so they run anywhere. Pass criteria are exact: a run split into
+segments must produce the same reduced-table steps and dump iterations as an
+uninterrupted run.
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from adept.warpx import deck as _deck
+from adept.warpx import restart as R
+
+FAKE = Path(__file__).parent / "fake_warpx.py"
+
+DECK = """
+max_step = 60
+geometry.dims = 1
+amr.n_cell = 16
+geometry.prob_lo = 0.
+geometry.prob_hi = 1.e-6
+warpx.cfl = 0.99
+diagnostics.diags_names = diag1
+diag1.diag_type = Full
+diag1.format = openpmd
+diag1.intervals = 10
+warpx.reduced_diags_names = fieldenergy
+fieldenergy.type = FieldEnergy
+fieldenergy.intervals = 5
+"""
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    """Throwaway MLflow store + fake WarpX binary, cwd in tmp_path."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path}/mlflow.db")
+    monkeypatch.setenv("MPLBACKEND", "Agg")
+    monkeypatch.setenv(R.POLL_ENV, "0.05")
+    monkeypatch.setenv("FAKE_WARPX_STEP_SLEEP", "0.02")
+    for k in ("SLURM_JOB_ID", "SLURM_JOB_QOS", "SLURM_RESTART_COUNT", R.STOP_FILE_ENV):
+        monkeypatch.delenv(k, raising=False)
+    shim = tmp_path / "warpx.1d"
+    shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE}" "$@"\n')
+    shim.chmod(0o755)
+    deck = tmp_path / "deck"
+    deck.write_text(DECK)
+    return {"tmp": tmp_path, "shim": shim, "deck": deck}
+
+
+def manifest(env, run="r1", overrides=None, deck=None, **restart):
+    return {
+        "solver": "warpx",
+        "mlflow": {"experiment": "warpx-restart-test", "run": run},
+        "warpx": {
+            "deck": str(deck or env["deck"]),
+            "binary": str(env["shim"]),
+            "mpi_ranks": 1,
+            "run_root": str(env["tmp"] / "runs"),
+            "overrides": dict(overrides or {}),
+            "restart": {"min_start_minutes": 0, **restart},
+        },
+    }
+
+
+def run_dir(env, run="r1") -> Path:
+    return env["tmp"] / "runs" / "warpx-restart-test" / run
+
+
+def run_until_complete(cfg, max_segments=30) -> list[R.ResumeResult]:
+    out = []
+    for _ in range(max_segments):
+        res = R.run_resumable(cfg)
+        out.append(res)
+        if res.status == "complete":
+            return out
+    raise AssertionError(f"not complete after {max_segments} segments: {out}")
+
+
+def table_steps(rd: Path) -> list[int]:
+    lines = (rd / "diags/reducedfiles/fieldenergy.txt").read_text().splitlines()
+    assert lines[0].startswith("#"), "header must stay first"
+    assert sum(ln.startswith("#") for ln in lines) == 1, "a restart must not add a second header"
+    return [int(ln.split()[0]) for ln in lines[1:]]
+
+
+def dump_iters(rd: Path) -> list[int]:
+    return sorted(int(p.stem.split("_")[1]) for p in (rd / "diags/diag1").glob("openpmd_*.h5"))
+
+
+def mlflow_run(run_id):
+    from adept import patched_mlflow as mlflow
+
+    return mlflow.tracking.MlflowClient().get_run(run_id)
+
+
+# ---------------------------------------------------------------------------
+# deck preparation
+
+
+def test_prepare_deck_injects_checkpoint_and_signals():
+    prep = R.prepare_deck(_deck.parse_deck(DECK))
+    d = prep.deck
+    assert prep.injected_chk and prep.chk_prefix == "restart/chk"
+    assert d["diagnostics.diags_names"] == ["diag1", "adept_chk"]
+    assert d["adept_chk.format"] == "checkpoint" and d["adept_chk.intervals"] == 0
+    assert d["adept_chk.dump_last_timestep"] == 1
+    assert d["diag1.dump_last_timestep"] == 0
+    assert d["warpx.break_signals"] == ["TERM", "USR1"]
+    assert d["warpx.checkpoint_signals"] == "USR2"
+
+
+def test_prepare_deck_reuses_existing_checkpoint_diag():
+    base = _deck.parse_deck(
+        DECK.replace("diagnostics.diags_names = diag1", "diagnostics.diags_names = diag1 chk")
+        + "chk.diag_type = Full\nchk.format = checkpoint\nchk.intervals = 120000\nchk.file_prefix = chkpts/chk\n"
+    )
+    prep = R.prepare_deck(base)
+    assert not prep.injected_chk
+    assert prep.chk_diag == "chk" and prep.chk_prefix == "chkpts/chk"
+    assert prep.deck["diagnostics.diags_names"] == ["diag1", "chk"]
+
+
+@pytest.mark.parametrize(
+    ("extra", "match"),
+    [
+        ("diag1.dump_last_timestep = 1\n", "off-cadence"),
+        ("diag1.openpmd_encoding = g\n", "openpmd_encoding"),
+        ("warpx.verbose = 0\n", "verbose"),
+        ("max_step = 2*30\n", "literal number"),
+        ("diagnostics.diags_names = diag1 btd\nbtd.diag_type = BackTransformed\n", "BackTransformed"),
+        (
+            "warpx.reduced_diags_names = fieldenergy probe\nprobe.type = FieldProbe\nprobe.integrate = 1\n",
+            "integrating FieldProbe",
+        ),
+        (
+            "diagnostics.diags_names = diag1 chk scr\nchk.format = checkpoint\nchk.intervals = 100\n"
+            "scr.diag_type = BoundaryScraping\n",
+            "scraping buffer",
+        ),
+        ("warpx.checkpoint_signals = USR1\n", "both"),
+    ],
+)
+def test_prepare_deck_rejects(extra, match):
+    with pytest.raises(ValueError, match=match):
+        R.prepare_deck(_deck.parse_deck(DECK + extra))
+
+
+def test_compare_base_decks():
+    old = _deck.parse_deck(DECK)
+    assert R.compare_base_decks(old, dict(old)) is False
+    assert R.compare_base_decks(old, {**old, "max_step": 80}) is True
+    with pytest.raises(ValueError, match="only increases"):
+        R.compare_base_decks(old, {**old, "max_step": 40})
+    with pytest.raises(ValueError, match=r"amr\.n_cell"):
+        R.compare_base_decks(old, {**old, "amr.n_cell": 32})
+    with pytest.raises(ValueError, match="added or removed"):
+        R.compare_base_decks(old, {**old, "stop_time": 1e-12})
+
+
+# ---------------------------------------------------------------------------
+# rewind and checkpoint trust
+
+
+def test_truncate_table_drops_later_and_partial_rows(tmp_path):
+    p = tmp_path / "t.txt"
+    p.write_text("#[0]step() [1]time(s)\n5 1.0\n10 2.0\n15 3.0\n20 4.0\n25 5.")  # last row partial
+    removed_to = tmp_path / "removed"
+    assert R.truncate_table(p, 10, removed_to) == 3
+    assert p.read_text() == "#[0]step() [1]time(s)\n5 1.0\n10 2.0\n"
+    assert removed_to.read_text().count("\n") == 3
+
+
+def test_truncate_table_fieldprobe_header_kept(tmp_path):
+    p = tmp_path / "probe.txt"
+    p.write_text("[0]step() [1]time(s) [2]x(m)\n10 1.0 0.1\n10 1.0 0.2\n20 2.0 0.1\n20 2.0 0.2\n")
+    R.truncate_table(p, 10)
+    assert p.read_text() == "[0]step() [1]time(s) [2]x(m)\n10 1.0 0.1\n10 1.0 0.2\n"
+
+
+def test_rewind_outputs_moves_later_dumps(tmp_path):
+    deck = R.prepare_deck(_deck.parse_deck(DECK)).deck
+    (tmp_path / "diags/diag1").mkdir(parents=True)
+    for it in (0, 10, 20, 30):
+        (tmp_path / f"diags/diag1/openpmd_{it:06d}.h5").write_bytes(b"x")
+    (tmp_path / "diags/reducedfiles").mkdir(parents=True)
+    (tmp_path / "diags/reducedfiles/fieldenergy.txt").write_text("#h\n" + "".join(f"{s} 0\n" for s in range(5, 35, 5)))
+    rew = R.rewind_outputs(tmp_path, deck, 20, tmp_path / "rewound/segment-002")
+    assert rew == {"moved": 1, "rows_removed": 2}
+    assert dump_iters(tmp_path) == [0, 10, 20]
+    assert (tmp_path / "rewound/segment-002/diags/diag1/openpmd_000030.h5").is_file()
+    assert table_steps(tmp_path) == [5, 10, 15, 20]
+
+
+def _fake_chk(root: Path, step: int, *, dm: bool = True) -> Path:
+    d = root / f"restart/chk{step:09d}"
+    (d / "Level_0").mkdir(parents=True)
+    (d / "WarpXHeader").write_text(f"Checkpoint version: 1\n1\n{step} \n1 \n{step * 1e-16} \n0 \n1e-16 \n")
+    if dm:
+        (d / "Level_0/DM").write_text("1\n")
+    return d
+
+
+def test_checkpoint_trust_rules(tmp_path):
+    def classify(**kw):
+        good, bad = R.classify_checkpoints(tmp_path, "restart/chk", **{"trusted": set(), **kw})
+        return [c.step for c in good], [c.step for c in bad]
+
+    _fake_chk(tmp_path, 10)
+    _fake_chk(tmp_path, 20)
+    # newest has a complete payload but no evidence WarpX finished it
+    assert classify(exited_cleanly=False, step_printed=20) == ([10], [20])
+    assert classify(exited_cleanly=False, step_printed=21) == ([10, 20], [])  # a later STEP line
+    assert classify(exited_cleanly=True, step_printed=-1) == ([10, 20], [])  # clean exit
+    assert classify(exited_cleanly=False, step_printed=-1, trusted={20}) == ([10, 20], [])  # validated before
+    _fake_chk(tmp_path, 30, dm=False)  # killed mid-write
+    # starting checkpoint 30 proves 20 was finished; 30 itself is never trusted
+    assert classify(exited_cleanly=False, step_printed=20) == ([10, 20], [30])
+    assert classify(exited_cleanly=True, step_printed=99) == ([10, 20], [30])
+    good, _ = R.classify_checkpoints(tmp_path, "restart/chk", exited_cleanly=True, step_printed=-1, trusted=set())
+    removed = R.prune_checkpoints(tmp_path, "restart/chk", good)
+    assert removed == [str(tmp_path / "restart/chk000000010")]
+    assert (tmp_path / "restart/chk000000020").is_dir()
+
+
+# ---------------------------------------------------------------------------
+# end to end through ergoExo
+
+
+def test_segmented_run_matches_uninterrupted(env):
+    ref = run_until_complete(manifest(env, run="ref"))
+    assert len(ref) == 1
+    results = run_until_complete(manifest(env, run="seg", stop_after=0.01))  # ~0.6 s per segment
+    assert len(results) >= 2, "stop_after should split the run"
+    assert all(r.exit_code == R.EXIT_CHECKPOINTED for r in results[:-1]) and results[-1].exit_code == 0
+    assert len({r.mlflow_run_id for r in results}) == 1, "one MLflow run per simulation"
+
+    ref_dir, seg_dir = run_dir(env, "ref"), run_dir(env, "seg")
+    assert table_steps(seg_dir) == table_steps(ref_dir) == list(range(5, 65, 5))
+    assert dump_iters(seg_dir) == dump_iters(ref_dir) == [10, 20, 30, 40, 50, 60]
+
+    state = R.load_state(seg_dir)
+    assert state["status"] == "complete" and len(state["segments"]) == len(results)
+    for seg in state["segments"]:
+        assert (seg_dir / f"segments/{seg['index']:03d}/job.json").is_file()
+    assert [c.step for c in R.list_checkpoints(seg_dir, "restart/chk")] == [60], "only the final checkpoint is kept"
+
+    run = mlflow_run(results[-1].mlflow_run_id)
+    assert run.info.status == "FINISHED"
+    assert run.data.tags["warpx.restart.state"] == "complete"
+    assert run.data.params["deck.max_step_1"] == "60" and "deck.max_step" not in run.data.params
+    assert "warpx.binary" not in run.data.params, "operational keys stay out of params in restart mode"
+    assert run.data.metrics["final_step"] == 60
+    assert run.data.metrics["restart_segments"] == len(results)
+    from adept import patched_mlflow as mlflow
+
+    arts = {a.path for a in mlflow.tracking.MlflowClient().list_artifacts(run.info.run_id, "segments")}
+    assert arts == {f"segments/{k:03d}" for k in range(1, len(results) + 1)}
+
+
+def test_checkpointed_run_is_killed_in_mlflow(env):
+    res = R.run_resumable(manifest(env, stop_after=0.006))
+    assert res.status == "checkpointed" and res.exit_code == R.EXIT_CHECKPOINTED
+    run = mlflow_run(res.mlflow_run_id)
+    assert run.info.status == "KILLED" and run.data.tags["warpx.restart.state"] == "checkpointed"
+    seg = R.load_state(run_dir(env))["segments"][0]
+    assert seg["reason"] == "walltime" and seg["exit_code"] == 0
+    assert ["SIGUSR1", "walltime"] in seg["signals_sent"]
+
+
+def test_stop_file(env, monkeypatch):
+    stop = env["tmp"] / "stop"
+    monkeypatch.setenv(R.STOP_FILE_ENV, str(stop))
+    log = run_dir(env) / "stdout.log"
+
+    def touch_when_stepping():  # the "sentinel": fires once WarpX is running
+        for _ in range(600):
+            if log.is_file() and "STEP 5 ends" in log.read_text(errors="replace"):
+                stop.touch()
+                return
+            time.sleep(0.02)
+
+    threading.Thread(target=touch_when_stepping, daemon=True).start()
+    res = R.run_resumable(manifest(env))
+    assert res.status == "checkpointed"
+    assert R.load_state(run_dir(env))["segments"][0]["reason"] == "stop_file"
+    # A stop requested before the segment starts launches nothing and records no segment.
+    res = R.run_resumable(manifest(env))
+    assert res.status == "checkpointed" and "before start" in res.detail
+    assert len(R.load_state(run_dir(env))["segments"]) == 1
+    stop.unlink()
+    assert run_until_complete(manifest(env))[-1].status == "complete"
+    assert table_steps(run_dir(env)) == list(range(5, 65, 5))
+
+
+def test_signals_wait_for_warpx_handlers(env, monkeypatch):
+    """A stop due before WarpX installs its handlers must not kill it."""
+    monkeypatch.setenv("FAKE_WARPX_STARTUP", "1.0")
+    res = R.run_resumable(manifest(env, stop_after=0.001))
+    assert res.status == "checkpointed"
+    seg = R.load_state(run_dir(env))["segments"][0]
+    assert seg["exit_code"] == 0, "USR1 before the handlers would have killed WarpX (exit -10)"
+
+
+def test_kill_during_checkpoint_write_falls_back(env, monkeypatch):
+    deck = env["tmp"] / "deck-chk"
+    deck.write_text(
+        DECK.replace("diagnostics.diags_names = diag1", "diagnostics.diags_names = diag1 chk")
+        + "chk.diag_type = Full\nchk.format = checkpoint\nchk.intervals = 20\nchk.file_prefix = chkpts/chk\n"
+    )
+    monkeypatch.setenv("FAKE_WARPX_PARTIAL_CHK_AT", "35")
+    res = R.run_resumable(manifest(env, deck=deck))
+    assert res.status == "checkpointed"  # killed (-9) after a complete checkpoint at 20
+    rd = run_dir(env)
+    seg = R.load_state(rd)["segments"][0]
+    assert seg["exit_code"] == -9 and seg["end_step"] == 20
+    monkeypatch.delenv("FAKE_WARPX_PARTIAL_CHK_AT")
+    assert run_until_complete(manifest(env, deck=deck))[-1].status == "complete"
+    seg2 = R.load_state(rd)["segments"][1]
+    assert seg2["restart_step"] == 20
+    assert (rd / "chkpts/chk000035.incomplete").is_dir(), "the partial checkpoint is kept aside, never used"
+    assert table_steps(rd) == list(range(5, 65, 5))
+    assert dump_iters(rd) == [10, 20, 30, 40, 50, 60]
+    assert (rd / "rewound/segment-002/diags/diag1/openpmd_000030.h5").is_file()
+
+
+def test_crash_without_progress_raises_then_resumes(env, monkeypatch):
+    monkeypatch.setenv("FAKE_WARPX_CRASH_AT", "3")
+    with pytest.raises(RuntimeError, match="no new complete checkpoint"):
+        R.run_resumable(manifest(env))
+    state = R.load_state(run_dir(env))
+    assert state["status"] == "failed"
+    assert mlflow_run(state["mlflow_run_id"]).info.status == "FAILED"
+    monkeypatch.delenv("FAKE_WARPX_CRASH_AT")
+    results = run_until_complete(manifest(env))
+    assert results[-1].mlflow_run_id == state["mlflow_run_id"]
+
+
+def test_complete_run_refuses_rerun_and_extends(env):
+    first = run_until_complete(manifest(env))[-1]
+    with pytest.raises(RuntimeError, match="already complete"):
+        R.run_resumable(manifest(env))
+    ext = run_until_complete(manifest(env, overrides={"max_step": 80}))[-1]
+    assert ext.mlflow_run_id == first.mlflow_run_id
+    rd = run_dir(env)
+    assert table_steps(rd) == list(range(5, 85, 5))
+    state = R.load_state(rd)
+    assert state["legs"] == [{"max_step": 60, "stop_time": None}, {"max_step": 80, "stop_time": None}]
+    assert state["segments"][-1]["restart_step"] == 60
+    params = mlflow_run(ext.mlflow_run_id).data.params
+    assert params["deck.max_step_1"] == "60" and params["deck.max_step_2"] == "80"
+    with pytest.raises(ValueError, match="only increases"):
+        R.run_resumable(manifest(env, overrides={"max_step": 70}))
+
+
+def test_wrong_mlflow_run_is_refused(env):
+    from adept import ergoExo
+
+    R.run_resumable(manifest(env, stop_after=0.006))
+    exo = ergoExo()  # a driver that does not resume the stored run
+    modules = exo.setup(cfg=manifest(env, stop_after=0.006))
+    with pytest.raises(RuntimeError, match="belongs to MLflow run"):
+        exo(modules)
+
+
+def test_live_lock_holder_is_refused(env):
+    rd = run_dir(env)
+    rd.mkdir(parents=True)
+    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        (rd / R.LOCK_FILE).write_text(
+            json.dumps({"job_id": None, "host": socket.gethostname(), "pid": holder.pid, "restart_count": 0})
+        )
+        with pytest.raises(RuntimeError, match="is locked by"):
+            R.run_resumable(manifest(env))
+    finally:
+        holder.kill()
+        holder.wait()
+    # dead holder on this host: stale, replaced
+    assert run_until_complete(manifest(env))[-1].status == "complete"
+
+
+def test_scheduled_checkpoints_are_rotated(env, monkeypatch):
+    monkeypatch.setenv("FAKE_WARPX_STEP_SLEEP", "0.03")
+    res = run_until_complete(manifest(env, checkpoint_every=0.005))  # every 0.3 s over a ~1.8 s run
+    rd = run_dir(env)
+    seg = R.load_state(rd)["segments"][0]
+    assert len(res) == 1 and sum(s == ["SIGUSR2", "schedule"] for s in seg["signals_sent"]) >= 3
+    assert [c.step for c in R.list_checkpoints(rd, "restart/chk")] == [60]
+    assert dump_iters(rd) == [10, 20, 30, 40, 50, 60], "checkpoint signals add no field dumps"
+
+
+def test_restart_block_absent_keeps_old_behaviour(env):
+    from adept import ergoExo
+
+    cfg = manifest(env)
+    del cfg["warpx"]["restart"]
+    exo = ergoExo()
+    modules = exo.setup(cfg=cfg)
+    out, _post, _rid = exo(modules)
+    rd = Path(out["solver result"]["run_dir"])
+    assert rd.parent == env["tmp"] / "runs" and not (rd / R.STATE_FILE).exists()
+    assert table_steps(rd) == list(range(5, 65, 5))
