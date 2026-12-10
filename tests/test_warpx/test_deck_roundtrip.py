@@ -125,6 +125,7 @@ def test_rendered_decks_pass_amrex_lexing_check() -> None:
         'k = "0"',
         'k = "a" "b c"',
         "# don't\nk = 1  # it's fine",
+        '# Example delimiter: """ [x] a==b\namrex.use_gpu_aware_mpi = 0',
         'e.f(x,y,z) = "if(x==0,1,0)"',
     ],
 )

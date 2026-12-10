@@ -102,8 +102,6 @@ def check_amrex_lexing(text: str, source: str) -> None:
             f'from adept. Write it as key = value, with double quotes for strings (key = "a b").'
         )
 
-    if '"""' in text:
-        fail("triple quotes", text.index('"""'))
     in_quote = False
     prev = " "
     i = 0
@@ -121,6 +119,8 @@ def check_amrex_lexing(text: str, source: str) -> None:
         if ch == '"':
             if not (at_token_start or prev == "="):
                 fail("a quote inside a token", i)
+            if text.startswith('"""', i):
+                fail("triple quotes", i)
             in_quote = True
         elif ch == "'":
             fail("a single quote", i)
