@@ -46,9 +46,11 @@ def test_glued_key_value_and_comments() -> None:
 
 
 @pytest.mark.parametrize("q", ['"', "'"])
-def test_quoted_value_glued_to_key(q: str) -> None:
-    # Valid ParmParse (AMREX_DEFAULT_INIT, command-line overrides): the quote opens right after "key=".
-    parsed = _deck.parse_deck(f"amrex.use_gpu_aware_mpi={q}0{q} e.f(x,y,z)={q}n0 * exp(z / Ln){q}\nmax_step=1\n")
+@pytest.mark.parametrize("eq", ["=", " =", "= ", " = "])
+def test_quoted_value_with_any_spacing_around_equals(q: str, eq: str) -> None:
+    # Valid ParmParse (AMREX_DEFAULT_INIT, command-line overrides) may glue the quote to "key=" or to "=".
+    text = f"amrex.use_gpu_aware_mpi{eq}{q}0{q} e.f(x,y,z){eq}{q}n0 * exp(z / Ln){q}\nmax_step{eq}1\n"
+    parsed = _deck.parse_deck(text)
     assert parsed == {"amrex.use_gpu_aware_mpi": "0", "e.f(x,y,z)": "n0 * exp(z / Ln)", "max_step": 1}
     assert parsed == _deck.parse_deck(_deck.render_deck(parsed))
 

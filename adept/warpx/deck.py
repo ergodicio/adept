@@ -93,11 +93,12 @@ def _tokenize(src: str) -> list[tuple[str, bool]]:
             else:
                 buf.append(ch)
         elif ch in _QUOTE_CHARS:
-            # A quoted value glued to its key (``key="v"``, valid ParmParse, e.g. in
-            # AMREX_DEFAULT_INIT or on the command line): emit ``key=`` as its own
-            # unquoted token so _split_glued_eq separates the key and "=".
-            if not quoted and _is_key_assignment("".join(buf)):
-                tokens.append(("".join(buf), False))
+            # A quoted value glued to the assignment (``key="v"`` or ``key ="v"``, valid
+            # ParmParse, e.g. in AMREX_DEFAULT_INIT or on the command line): emit the
+            # pending ``key=`` or ``=`` as its own unquoted token so the "=" is seen.
+            pending = "".join(buf)
+            if not quoted and (pending == "=" or _is_key_assignment(pending)):
+                tokens.append((pending, False))
                 buf = []
             quote = ch
             quoted = True
