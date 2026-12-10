@@ -14,6 +14,12 @@ WarpX 72280884a):
   ``Level_0/DM`` last;
 - ``STEP n starts`` / ``STEP n ends`` lines, "restart from checkpoint".
 
+Replay (FAKE_WARPX_REPLAY=<run dir of a real WarpX run>): instead of
+placeholder bytes, write that run's real outputs at the same labels — each
+openPMD dump is copied from ``<run>/diags/<diag>/openpmd_<n>.h5`` and each
+reduced-table row from ``<run>/diags/reducedfiles/<name>.txt`` — so the
+adept post-processing of a segmented run can be compared with the real run.
+
 Test knobs (environment): FAKE_WARPX_STEP_SLEEP (s per step),
 FAKE_WARPX_STARTUP (s before handlers are installed), FAKE_WARPX_CRASH_AT
 (exit 3 after that istep), FAKE_WARPX_PARTIAL_CHK_AT (start a checkpoint at
@@ -23,6 +29,7 @@ that istep, then SIGKILL itself mid-write).
 from __future__ import annotations
 
 import os
+import shutil
 import signal
 import sys
 import time
@@ -65,6 +72,47 @@ def main(argv: list[str]) -> int:
     for s in _as_list(deck.get("warpx.checkpoint_signals")):
         signal.signal(_signum(s), lambda *_: flags.__setitem__("checkpoint", True))
 
+    replay = os.environ.get("FAKE_WARPX_REPLAY")
+    rows: dict[str, dict[int, list[str]]] = {}
+    headers: dict[str, str] = {}
+    dumps: dict[str, dict[int, Path]] = {}
+    if replay:
+        src = Path(replay)
+        for rd in reduced:
+            lines = (src / "diags/reducedfiles" / f"{rd}.txt").read_text().splitlines(keepends=True)
+            headers[rd] = lines[0]
+            rows[rd] = {}
+            for ln in lines[1:]:
+                rows[rd].setdefault(int(ln.split()[0]), []).append(ln)
+        for n in fulls:
+            d = src / "diags" / n
+            dumps[n] = {int(p.stem.split("_")[1]): p for p in d.glob("openpmd_*.h5")} if d.is_dir() else {}
+
+    def write_outputs(n_label: int) -> None:
+        """Reduced rows and full dumps labelled n_label (fake cadence or replayed run)."""
+        for rd in reduced:
+            table = Path("diags/reducedfiles") / f"{rd}.txt"
+            if replay:
+                new = rows[rd].get(n_label, [])
+            else:
+                every = int(deck.get(f"{rd}.intervals", 1))
+                on_cadence = n_label > 0 and n_label % every == 0
+                new = [f"{n_label} {n_label * DT!r} {float(n_label)!r}\n"] if on_cadence else []
+            if new:
+                with table.open("a") as fh:
+                    fh.writelines(new)
+        for n in fulls:
+            d = Path(str(deck.get(f"{n}.file_prefix") or f"diags/{n}"))
+            if replay:
+                if n_label in dumps[n]:
+                    d.mkdir(parents=True, exist_ok=True)
+                    shutil.copy(dumps[n][n_label], d / f"openpmd_{n_label:06d}.h5")
+            else:
+                every = int(deck.get(f"{n}.intervals", 0))
+                if n_label > 0 and every > 0 and n_label % every == 0:
+                    d.mkdir(parents=True, exist_ok=True)
+                    (d / f"openpmd_{n_label:06d}.h5").write_bytes(b"fake")
+
     istep = 0
     restart = deck.get("amr.restart")
     if restart:
@@ -75,7 +123,9 @@ def main(argv: list[str]) -> int:
         for rd in reduced:
             p = Path("diags/reducedfiles") / f"{rd}.txt"
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text("#[0]step() [1]time(s) [2]value()\n")
+            p.write_text(headers.get(rd, "#[0]step() [1]time(s) [2]value()\n"))
+        if replay:
+            write_outputs(0)  # WarpX writes the step-0 diagnostics at initialization
 
     crash_at = int(os.environ.get("FAKE_WARPX_CRASH_AT", "-1"))
     partial_at = int(os.environ.get("FAKE_WARPX_PARTIAL_CHK_AT", "-1"))
@@ -98,17 +148,7 @@ def main(argv: list[str]) -> int:
         print(f"STEP {step + 1} starts ...", flush=True)
         time.sleep(sleep)
         istep = step + 1
-        for rd in reduced:
-            every = int(deck.get(f"{rd}.intervals", 1))
-            if istep % every == 0:
-                with (Path("diags/reducedfiles") / f"{rd}.txt").open("a") as fh:
-                    fh.write(f"{istep} {istep * DT!r} {float(istep)!r}\n")
-        for n in fulls:
-            every = int(deck.get(f"{n}.intervals", 0))
-            if every > 0 and istep % every == 0:
-                d = Path(str(deck.get(f"{n}.file_prefix") or f"diags/{n}"))
-                d.mkdir(parents=True, exist_ok=True)
-                (d / f"openpmd_{istep:06d}.h5").write_bytes(b"fake")
+        write_outputs(istep)
         if chk and chk_every > 0 and istep % chk_every == 0:
             write_checkpoint(istep)
         if istep == partial_at:

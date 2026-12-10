@@ -10,6 +10,7 @@ uninterrupted run.
 from __future__ import annotations
 
 import json
+import shutil
 import socket
 import subprocess
 import sys
@@ -23,6 +24,7 @@ from adept.warpx import deck as _deck
 from adept.warpx import restart as R
 
 FAKE = Path(__file__).parent / "fake_warpx.py"
+FIXTURE_RUN = Path(__file__).parent / "fixtures" / "smoke-1d"  # a real 100-step WarpX 1D run
 
 DECK = """
 max_step = 60
@@ -412,3 +414,84 @@ def test_restart_block_absent_keeps_old_behaviour(env):
     rd = Path(out["solver result"]["run_dir"])
     assert rd.parent == env["tmp"] / "runs" and not (rd / R.STATE_FILE).exists()
     assert table_steps(rd) == list(range(5, 65, 5))
+
+
+def _artifact_tree(run_id: str, path: str, dst: Path) -> Path:
+    from adept import patched_mlflow as mlflow
+
+    return Path(mlflow.artifacts.download_artifacts(run_id=run_id, artifact_path=path, dst_path=str(dst)))
+
+
+def _datasets(root: Path) -> dict:
+    import xarray as xr
+
+    out = {}
+    for p in sorted(root.rglob("*.nc")):
+        with xr.open_dataset(p) as ds:
+            out[str(p.relative_to(root))] = ds.load()
+    return out
+
+
+# Periodic checkpoints for the kill case: the fake writes checkpoints at 30 and 60, is killed while writing the
+# one at 75 (after the real rows up to step 70 are on disk), and the next segment must restart from 60.
+_KILL_CASE_OVERRIDES = {
+    "diagnostics.diags_names": ["diag1", "chk"],
+    "chk.diag_type": "Full",
+    "chk.format": "checkpoint",
+    "chk.intervals": 30,
+    "chk.file_prefix": "chkpts/chk",
+}
+
+
+@pytest.mark.parametrize("case", ["clean_stops", "kill_during_checkpoint"])
+def test_resumed_run_postprocessing_matches_uninterrupted(env, monkeypatch, case):
+    """Post-processing of a run split into segments equals that of the same run in one segment, on real
+    WarpX output: the fake binary replays the smoke-1d fixture (openPMD field + particle dumps at steps
+    0/50/100, FieldEnergy/ParticleEnergy rows every 10 steps), so the restart path feeds the real NetCDF
+    conversion, energy history, metrics and plots. ``clean_stops`` splits the run with checkpoint-and-stop
+    signals; ``kill_during_checkpoint`` kills it mid-checkpoint so the next segment restarts from an older
+    checkpoint and must rewind the real tables. Exact comparison of every binary/ dataset."""
+    import xarray as xr
+
+    monkeypatch.setenv("FAKE_WARPX_REPLAY", str(FIXTURE_RUN))
+    deck = env["tmp"] / "deck-smoke-1d"
+    shutil.copy(FIXTURE_RUN / "inputs", deck)
+    ref = run_until_complete(manifest(env, run="replay-ref", deck=deck))
+    if case == "clean_stops":
+        seg = run_until_complete(manifest(env, run="replay-seg", deck=deck, stop_after=0.01))
+        assert len(seg) >= 2, "stop_after should split the replayed run"
+    else:
+        cfg = manifest(env, run="replay-seg", deck=deck, overrides=_KILL_CASE_OVERRIDES)
+        monkeypatch.setenv("FAKE_WARPX_PARTIAL_CHK_AT", "75")
+        first = R.run_resumable(cfg)
+        assert first.status == "checkpointed"
+        monkeypatch.delenv("FAKE_WARPX_PARTIAL_CHK_AT")
+        seg = [first, *run_until_complete(cfg)]
+        segs = R.load_state(run_dir(env, "replay-seg"))["segments"]
+        assert segs[0]["exit_code"] == -9 and segs[1]["restart_step"] == 60
+        assert segs[1]["rewound"]["rows_removed"] >= 2, "the real step-70 rows must be rewound"
+    assert len(ref) == 1
+
+    a = _datasets(_artifact_tree(ref[-1].mlflow_run_id, "binary", env["tmp"] / "dl-ref"))
+    b = _datasets(_artifact_tree(seg[-1].mlflow_run_id, "binary", env["tmp"] / "dl-seg"))
+    assert {"FLD/e1.nc", "HIST/energy.nc", "RAW/electrons.nc"} <= set(a), sorted(a)
+    assert sorted(b) == sorted(a)
+    for key in a:
+        xr.testing.assert_equal(b[key], a[key])  # values and coordinates; attrs carry run paths
+    # the three dumps of the real run, nothing duplicated or lost by the restarts
+    fld_time = [d for d, n in a["FLD/e1.nc"].sizes.items() if n == 3]
+    assert fld_time, f"expected a 3-sample time axis in FLD/e1.nc, got {dict(a['FLD/e1.nc'].sizes)}"
+
+    plots_a = _artifact_tree(ref[-1].mlflow_run_id, "plots", env["tmp"] / "dl-ref")
+    plots_b = _artifact_tree(seg[-1].mlflow_run_id, "plots", env["tmp"] / "dl-seg")
+    pngs_a = sorted(str(p.relative_to(plots_a)) for p in plots_a.rglob("*.png"))
+    pngs_b = sorted(str(p.relative_to(plots_b)) for p in plots_b.rglob("*.png"))
+    assert "spacetime/e1.png" in pngs_a
+    assert pngs_b == pngs_a
+
+    ma, mb = mlflow_run(ref[-1].mlflow_run_id).data.metrics, mlflow_run(seg[-1].mlflow_run_id).data.metrics
+    for k in ("field_energy_final", "efield_energy_final", "bfield_energy_final", "energy_drift_frac"):
+        assert mb[k] == ma[k], k
+    assert ma["final_step"] == mb["final_step"] == 100
+    assert mb["restart_segments"] == len(seg)
+
