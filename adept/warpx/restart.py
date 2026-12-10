@@ -80,6 +80,38 @@ STOP_SIGNAL = signal.SIGUSR1  # WarpX: checkpoint (dump_last_timestep) and stop
 CHECKPOINT_SIGNAL = signal.SIGUSR2  # WarpX: checkpoint and continue
 END_KEYS = ("max_step", "stop_time")
 
+# WarpX checkpoints do not store random-number state, and a restart reseeds from warpx.random_seed. A
+# segment that restarts from a checkpoint therefore gets its own seed on the command line,
+# base + SEED_STRIDE * (k - 1) for segment k (base = the deck's integer seed; "default" = 1, as in WarpX),
+# so segments do not replay the same random sequence (USER 2026-12-10). WarpX parses the seed with
+# std::stoi and seeds rank r with (r + 1) * n (CPU) and (r + 1 + nprocs) * n (GPU).
+SEED_STRIDE = 1_000_003
+SEED_MAX = 2**31 - 1
+
+
+def segment_seed(deck_seed: Any, k: int) -> int | None:
+    """The ``warpx.random_seed`` for segment ``k`` restarting from a checkpoint, or None to keep the
+    deck's value (``random``: WarpX already draws a new seed at every start)."""
+    s = "default" if deck_seed is None else str(deck_seed).strip().strip("'\"")
+    if s == "random":
+        return None
+    if s == "default":
+        base = 1
+    else:
+        try:
+            base = int(s)
+        except ValueError:
+            raise ValueError(
+                f'warpx.random_seed = {deck_seed!r}: WarpX accepts "default", "random" or an integer > 0'
+            ) from None
+        if base <= 0:
+            raise ValueError(f"warpx.random_seed = {deck_seed!r} must be > 0")
+    seed = base + SEED_STRIDE * (k - 1)
+    if seed > SEED_MAX:
+        raise ValueError(f"segment {k} seed {seed} exceeds WarpX's limit {SEED_MAX} (deck seed {base})")
+    return seed
+
+
 # Preempt QOS defaults (minutes): first checkpoint just before the 2 h
 # guaranteed window ends, then every 20 min (USER 2026-12-09).
 PREEMPT_FIRST_AFTER_MIN = 115.0
@@ -243,6 +275,10 @@ def prepare_deck(base: _deck.Deck) -> PreparedDeck:
     verbose = deck.get("warpx.verbose", 1)
     if _is_number(verbose) and int(verbose) == 0:
         errors.append("warpx.verbose = 0: restart mode reads WarpX's STEP lines; set warpx.verbose = 1")
+    try:
+        segment_seed(deck.get("warpx.random_seed"), 1)
+    except ValueError as e:
+        errors.append(str(e))
 
     names = [str(n) for n in _as_list(deck.get("diagnostics.diags_names"))]
     fmt = {n: str(deck.get(f"{n}.format") or "plotfile").lower() for n in names}
@@ -987,6 +1023,9 @@ class RestartContext:
             "started": _now_iso(),
             "restart_from": str(source.path.relative_to(run_dir)) if source else None,
             "restart_step": source.step if source else None,
+            "random_seed": (
+                segment_seed(self.prepared.deck.get("warpx.random_seed"), k) if source is not None else None
+            ),
             "stop_at": _dt.datetime.fromtimestamp(stop_at).astimezone().isoformat() if stop_at else None,
             "checkpoint_schedule": [_dt.datetime.fromtimestamp(t).astimezone().isoformat() for t in schedule[:50]],
             "rewound": rew,
@@ -1011,6 +1050,8 @@ class RestartContext:
             prune_every=7.5 * float(os.environ.get(POLL_ENV, 2.0)),
         )
         extra_args = [f"amr.restart={source.path.relative_to(run_dir)}"] if source is not None else []
+        if seg["random_seed"] is not None:
+            extra_args.append(f"warpx.random_seed={seg['random_seed']}")
         banner = (
             f"##### adept-warpx segment {k} job={seg['slurm_job_id']} restart_count={seg['slurm_restart_count']} "
             f"restart_from={seg['restart_from']} started={seg['started']}"

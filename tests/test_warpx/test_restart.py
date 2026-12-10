@@ -152,6 +152,7 @@ def test_prepare_deck_reuses_existing_checkpoint_diag():
             "scraping buffer",
         ),
         ("warpx.checkpoint_signals = USR1\n", "both"),
+        ("warpx.random_seed = 0\n", "must be > 0"),
     ],
 )
 def test_prepare_deck_rejects(extra, match):
@@ -495,3 +496,45 @@ def test_resumed_run_postprocessing_matches_uninterrupted(env, monkeypatch, case
     assert ma["final_step"] == mb["final_step"] == 100
     assert mb["restart_segments"] == len(seg)
 
+
+@pytest.mark.parametrize(
+    ("deck_seed", "k", "expected"),
+    [
+        (None, 1, 1),  # absent = "default" = 1 in WarpX
+        ("default", 2, 1 + R.SEED_STRIDE),
+        (7, 3, 7 + 2 * R.SEED_STRIDE),
+        ("7", 2, 7 + R.SEED_STRIDE),
+        ("random", 5, None),  # WarpX already draws a new seed at every start
+    ],
+)
+def test_segment_seed(deck_seed, k, expected):
+    assert R.segment_seed(deck_seed, k) == expected
+
+
+@pytest.mark.parametrize("bad", [0, -3, "abc"])
+def test_segment_seed_rejects_invalid(bad):
+    with pytest.raises(ValueError, match="random_seed"):
+        R.segment_seed(bad, 2)
+
+
+def test_segment_seed_overflow_raises():
+    with pytest.raises(ValueError, match="exceeds"):
+        R.segment_seed(R.SEED_MAX - 10, 2)
+
+
+def test_restarted_segments_get_their_own_seed(env):
+    """Segment 1 keeps the deck's seed (identical to an uninterrupted run); every segment that restarts from a
+    checkpoint passes base + SEED_STRIDE * (k - 1) to WarpX on the command line."""
+    results = run_until_complete(manifest(env, overrides={"warpx.random_seed": 5}, stop_after=0.01))
+    assert len(results) >= 2
+    rd = run_dir(env)
+    segs = R.load_state(rd)["segments"]
+    assert segs[0]["restart_step"] is None and segs[0]["random_seed"] is None
+    for seg in segs[1:]:
+        k = seg["index"]
+        assert seg["restart_step"] is not None
+        assert seg["random_seed"] == 5 + R.SEED_STRIDE * (k - 1)
+        used = _deck.parse_deck_file(rd / f"segments/{k:03d}/warpx_used_inputs")
+        assert str(used["warpx.random_seed"]) == str(seg["random_seed"]), "WarpX must receive the segment seed"
+    first_used = _deck.parse_deck_file(rd / "segments/001/warpx_used_inputs")
+    assert first_used["warpx.random_seed"] == 5

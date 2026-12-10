@@ -157,7 +157,9 @@ MLflow run. It then:
   deck already has one checkpoint diagnostic, which is then used;
 - `warpx.break_signals = TERM USR1` and `warpx.checkpoint_signals = USR2` (merged with the deck's);
 - `dump_last_timestep = 0` on field diagnostics, so a stop adds no off-cadence dump. To recover a
-  final-step dump, restart from the final checkpoint with `warpx.write_diagnostics_on_restart = 1`.
+  final-step dump, restart from the final checkpoint with `warpx.write_diagnostics_on_restart = 1`;
+- a per-segment random seed (see *Random numbers* below), passed on the command line next to
+  `amr.restart` — the `inputs` file and the logged deck params do not change.
 
 Restart mode refuses decks it cannot run correctly: `dump_last_timestep = 1` set explicitly on a
 field diagnostic, group- or variable-based openPMD encoding, `BackTransformed` / `TimeAveraged`
@@ -207,9 +209,19 @@ srun --overlap --ntasks=1 --nodes=1 --cpus-per-task=1 --gres=none \
      bash -c 'trap "touch $ADEPT_WARPX_STOP_FILE; exit 0" TERM; while true; do sleep 1; done' &
 ```
 
-**Limitations.** WarpX checkpoints do not store random-number state: with collisions or other
-stochastic physics a restarted run is statistically, not bitwise, equivalent to an uninterrupted
-one, and each segment reseeds from the deck's seed.
+**Random numbers.** WarpX checkpoints do not store random-number state, and a restarted WarpX
+reseeds from `warpx.random_seed`. Left alone, every segment would replay the same random sequence
+(collisions, ionization, …) on different particle states. A segment that restarts from a checkpoint
+therefore runs with `warpx.random_seed = base + 1000003 * (k - 1)` for segment `k`, where `base` is
+the deck's integer seed (`default` or absent counts as 1, which is what WarpX does). A fresh start
+(the first segment, or a restart before any checkpoint exists) keeps the deck's seed, so an
+uninterrupted run is unchanged. With `warpx.random_seed = random` nothing is overridden: WarpX draws
+a new seed at every start. Each segment's seed is recorded in `segments/<k>/job.json`. A seed that
+would exceed WarpX's limit (2147483647) is an error.
+
+**Limitations.** Because of the reseeding above, a restarted run with collisions or other stochastic
+physics is statistically, not bitwise, equivalent to an uninterrupted one. Post-processing is not
+checkpointed: on a preemptible QOS a post-processing step that is cut off starts again from scratch.
 
 ## Units
 
