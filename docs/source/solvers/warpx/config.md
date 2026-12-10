@@ -34,7 +34,7 @@ warpx:
 | `deck` | string | Path to the native WarpX inputs file, repo-relative or absolute (required). This file is parsed, optionally patched by `overrides`, re-rendered to `inputs` in the run directory, and every key is logged to MLflow. |
 | `reference_density` | string \| float | Physical reference density that fixes the normalization used for MLflow comparability and (in M2+) for converting diagnostics to code units. A pint-parsable string (`"9.05e21 /cc"`) or a bare number interpreted as cm^-3 (the OSIRIS `simulation.n0` convention). Falls back to the deck's `my_constants.n0` interpreted as SI m^-3. |
 | `binary` | string | Path to the built WarpX executable. Optional — see [Binary resolution](#binary-resolution). |
-| `mpi_ranks` | int | `1` runs the binary directly; `>1` launches `<mpi_launcher> -n N` (default `1`) |
+| `mpi_ranks` | int | `1` runs the binary directly, with MPICH GPU support off (see [Single-rank runs](#single-rank-runs-and-mpich-gpu-support)); `>1` launches `<mpi_launcher> -n N` (default `1`) |
 | `mpi_launcher` | string | Launcher for `mpi_ranks > 1` (default `srun`; use `mpirun` locally) |
 | `extra_mpi_args` | list[string] | Extra arguments passed to the launcher, e.g. `["--gpus-per-task=1"]` |
 | `run_root` | string | Parent directory for per-run working dirs (default `./checkpoints`) |
@@ -42,6 +42,27 @@ warpx:
 
 > **Note on `run_root`:** as with the OSIRIS wrapper, the default sits inside `checkpoints/`
 > deliberately — sync scripts exclude it, so in-flight and finished WarpX outputs survive a sync.
+
+### Single-rank runs and MPICH GPU support
+
+With `mpi_ranks: 1` the runner starts WarpX without a launcher, so Cray MPICH initializes as a
+singleton, and it sets `MPICH_GPU_SUPPORT_ENABLED=0` in WarpX's environment (Perlmutter's `gpu`
+module exports `1`). With GPU support on, every singleton a user starts on a node shares one MPICH
+GPU-transport setup file, `/dev/shm/gtl-shared-mem-setup-kvs_-<uid>.tmp`. Each start truncates it
+and then writes into its own mapping of it, so two starts that reach this step at the same moment
+can kill one process with SIGBUS (WarpX exit status -7, nothing written to stdout/stderr). This is
+the suspected cause of the occasional start-up failures of scans that start one run per GPU; it
+was reproduced on Perlmutter only with forced timing and is not confirmed in production (MLflow
+experiment 189210). One rank exchanges no GPU buffers between ranks, so nothing is lost; AMReX then
+defaults `amrex.use_gpu_aware_mpi` to false by itself.
+
+The run raises `ValueError` before WarpX starts (and, through `BaseWarpX`, before anything is
+logged) if `amrex.use_gpu_aware_mpi` ends up true — from the deck, or from the `AMREX_DEFAULT_INIT`
+environment variable, which AMReX reads before the deck — or if the caller's explicit `env` sets
+`MPICH_GPU_SUPPORT_ENABLED` to anything but `0`. Inputs pulled in by a ParmParse `FILE =` include
+are not inspected, and a wrapper script used as `binary` must not turn GPU support back on (for
+example by sourcing a profile that exports it). Runs with `mpi_ranks > 1` are unchanged: each
+launcher step gets its own setup-file name. `mpi_ranks` below 1 is rejected.
 
 ### Binary resolution
 

@@ -5,7 +5,8 @@ sets up a per-run work directory, writes the rendered inputs there, invokes
 the configured launcher (``srun`` by default — the team runs on
 Perlmutter/Slurm; override with ``mpi_launcher: mpirun`` for a local MPI)
 when ``mpi_ranks > 1`` — or runs the binary directly when ``mpi_ranks == 1``
-— and captures stdout/stderr to files for later artifact upload.
+(with MPICH GPU support off; see :func:`single_rank_mpi_env`) — and captures
+stdout/stderr to files for later artifact upload.
 
 Error handling differs from the OSIRIS runner on purpose: WarpX/AMReX fails
 loudly (``amrex::Abort`` and failed assertions exit non-zero), so the exit
@@ -182,6 +183,92 @@ def _run_produced_output(run_dir: Path, deck: _deck.Deck) -> bool:
     return False
 
 
+# Single-rank WarpX starts without a launcher, so Cray MPICH initializes as a
+# singleton. With MPICH GPU support on (Perlmutter's `gpu` module exports
+# MPICH_GPU_SUPPORT_ENABLED=1), MPI_Init sets up its GPU transport layer (GTL)
+# through /dev/shm/gtl-shared-mem-setup-kvs_-<uid>.tmp: the same file for every
+# singleton the user runs on the node (an `srun` step gets a per-step name). Each
+# process opens it without O_EXCL, truncates it to 0 and back to 68 bytes, maps it
+# and writes into the mapping, so a second single-rank WarpX starting at the same
+# moment can truncate the file under the first one's mapping. The first one then
+# dies with SIGBUS (exit status -7) before WarpX prints anything — the suspected
+# cause of the occasional start-up failure of one-run-per-GPU scans (reproduced on
+# Perlmutter only with forced timing, not confirmed in production; MLflow
+# experiment 189210). One rank passes no GPU buffers between ranks, so single-rank
+# runs switch MPICH GPU support off; AMReX then defaults
+# ``amrex.use_gpu_aware_mpi`` to false by itself. A wrapper script used as the
+# binary must not turn it back on (e.g. by sourcing a profile that exports it).
+MPICH_GPU_SUPPORT_VAR = "MPICH_GPU_SUPPORT_ENABLED"
+GPU_AWARE_MPI_KEY = "amrex.use_gpu_aware_mpi"
+# ParmParse definitions AMReX reads before the inputs file (the deck overrides them).
+AMREX_DEFAULT_INIT_VAR = "AMREX_DEFAULT_INIT"
+
+
+def _parmparse_bool(key: str, value: Any) -> bool:
+    """Read a ParmParse bool the way AMReX does: true/t/false/f (any case) or a number."""
+    if isinstance(value, list):
+        raise ValueError(f"{key} must be a single value, got {value!r}")
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    text = str(value).strip().lower()
+    if text in ("true", "t"):
+        return True
+    if text in ("false", "f"):
+        return False
+    try:
+        return float(text) != 0
+    except ValueError:
+        raise ValueError(f"cannot read {key} = {value!r} as a bool") from None
+
+
+def single_rank_mpi_env(
+    deck: _deck.Deck, env: dict[str, str] | None = None, *, inherited: dict[str, str] | None = None
+) -> dict[str, str]:
+    """Environment entries a single-rank (launcher-less) WarpX run needs.
+
+    Returns ``{MPICH_GPU_SUPPORT_ENABLED: "0"}`` (see the comment above).
+
+    ``deck`` is the parsed deck as WarpX will read it; ``env`` the caller's
+    explicit settings; ``inherited`` the environment WarpX inherits (default
+    ``os.environ``). Raises ``ValueError`` if ``amrex.use_gpu_aware_mpi`` ends up
+    true — from ``AMREX_DEFAULT_INIT`` (read before the deck) or the deck, last
+    definition wins as in ParmParse — which would hand GPU pointers to an MPI
+    without GPU support, or if ``env`` asks for MPICH GPU support. Inputs pulled in
+    by a ParmParse ``FILE =`` include are not inspected.
+    """
+    launch = {**(os.environ if inherited is None else inherited), **(env or {})}
+    definitions: list[tuple[str, Any]] = []
+    default_init = launch.get(AMREX_DEFAULT_INIT_VAR, "").strip()
+    if default_init:
+        try:
+            pre = _deck.parse_deck(default_init)
+        except ValueError as e:
+            raise ValueError(f"cannot parse {AMREX_DEFAULT_INIT_VAR}={default_init!r}: {e}") from None
+        if GPU_AWARE_MPI_KEY in pre:
+            definitions.append((AMREX_DEFAULT_INIT_VAR, pre[GPU_AWARE_MPI_KEY]))
+    if GPU_AWARE_MPI_KEY in deck:
+        definitions.append(("the deck", deck[GPU_AWARE_MPI_KEY]))
+    if definitions:
+        where, value = definitions[-1]
+        if _parmparse_bool(GPU_AWARE_MPI_KEY, value):
+            raise ValueError(
+                f"{GPU_AWARE_MPI_KEY} = {value!r} (from {where}) in a single-rank WarpX run. Single-rank runs set "
+                f"{MPICH_GPU_SUPPORT_VAR}=0, which turns Cray MPICH's GPU support off (concurrent singleton starts "
+                f"on one node share its GTL /dev/shm setup file and can die with SIGBUS), so GPU buffers must not "
+                f"be passed to MPI. Set {GPU_AWARE_MPI_KEY} to 0 or remove it; one rank exchanges no GPU buffers."
+            )
+    requested = (env or {}).get(MPICH_GPU_SUPPORT_VAR)
+    if requested is not None and requested.strip() != "0":
+        raise ValueError(
+            f"env sets {MPICH_GPU_SUPPORT_VAR}={requested!r} for a single-rank WarpX run; single-rank runs use "
+            f"{MPICH_GPU_SUPPORT_VAR}=0 (concurrent singleton starts on one node share Cray MPICH's GTL /dev/shm "
+            f"setup file and can die with SIGBUS at start-up)."
+        )
+    return {MPICH_GPU_SUPPORT_VAR: "0"}
+
+
 def run_warpx(
     deck_text: str,
     *,
@@ -206,6 +293,10 @@ def run_warpx(
     binary = Path(binary).expanduser().resolve()
     if not binary.exists():
         raise FileNotFoundError(f"WarpX binary not found: {binary}")
+    if mpi_ranks < 1:
+        raise ValueError(f"mpi_ranks must be >= 1, got {mpi_ranks}")
+    # Validated before the run directory exists, so a rejected deck leaves nothing behind.
+    launch_env = single_rank_mpi_env(_deck.parse_deck(deck_text), env) if mpi_ranks == 1 else {}
 
     run_dir = _make_run_dir(Path(run_root).expanduser().resolve())
     (run_dir / INPUTS_FILENAME).write_text(deck_text)
@@ -222,6 +313,7 @@ def run_warpx(
     merged_env = os.environ.copy()
     if env:
         merged_env.update(env)
+    merged_env.update(launch_env)
 
     stdout_path = run_dir / "stdout.log"
     stderr_path = run_dir / "stderr.log"
