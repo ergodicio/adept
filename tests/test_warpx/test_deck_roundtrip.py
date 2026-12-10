@@ -106,3 +106,27 @@ def test_flat_dict_sanitizes_and_expands_lists() -> None:
     assert flat["electrons.density_function_x_y_z"] == "n0"
     assert flat["laser1.position.0"] == 0.0
     assert flat["laser1.position.2"] == 1.0e-6
+
+
+def test_rendered_decks_pass_amrex_lexing_check() -> None:
+    # The runner checks raw text WarpX reads directly; adept's own rendering must always pass.
+    parsed = _deck.parse_deck(SMOKE_DECK.read_text())
+    parsed["e.label"] = "don't # keep"  # a ' and a # inside a double-quoted string are fine for both lexers
+    parsed["e.f(x,y,z)"] = "if(x==0,1,0)"
+    _deck.check_amrex_lexing(_deck.render_deck(parsed), "rendered")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'k="0"',
+        'k ="0"',
+        'k= "0"',
+        'k = "0"',
+        'k = "a" "b c"',
+        "# don't\nk = 1  # it's fine",
+        'e.f(x,y,z) = "if(x==0,1,0)"',
+    ],
+)
+def test_amrex_lexing_check_accepts_shared_syntax(text: str) -> None:
+    _deck.check_amrex_lexing(text, "text")

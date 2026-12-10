@@ -235,13 +235,16 @@ def single_rank_mpi_env(
     ``os.environ``). Raises ``ValueError`` if ``amrex.use_gpu_aware_mpi`` ends up
     true — from ``AMREX_DEFAULT_INIT`` (read before the deck) or the deck, last
     definition wins as in ParmParse — which would hand GPU pointers to an MPI
-    without GPU support, or if ``env`` asks for MPICH GPU support. Inputs pulled in
-    by a ParmParse ``FILE =`` include are not inspected.
+    without GPU support, or if ``env`` asks for MPICH GPU support; and, through
+    :func:`adept.warpx.deck.check_amrex_lexing`, if ``AMREX_DEFAULT_INIT`` uses
+    syntax AMReX may tokenize differently from adept. Inputs pulled in by a
+    ParmParse ``FILE =`` include are not inspected.
     """
     launch = {**(os.environ if inherited is None else inherited), **(env or {})}
     definitions: list[tuple[str, Any]] = []
     default_init = launch.get(AMREX_DEFAULT_INIT_VAR, "").strip()
     if default_init:
+        _deck.check_amrex_lexing(default_init, AMREX_DEFAULT_INIT_VAR)  # WarpX reads it as written
         try:
             pre = _deck.parse_deck(default_init)
         except ValueError as e:
@@ -296,7 +299,10 @@ def run_warpx(
     if mpi_ranks < 1:
         raise ValueError(f"mpi_ranks must be >= 1, got {mpi_ranks}")
     # Validated before the run directory exists, so a rejected deck leaves nothing behind.
-    launch_env = single_rank_mpi_env(_deck.parse_deck(deck_text), env) if mpi_ranks == 1 else {}
+    launch_env: dict[str, str] = {}
+    if mpi_ranks == 1:
+        _deck.check_amrex_lexing(deck_text, "the deck text")  # WarpX reads it as written
+        launch_env = single_rank_mpi_env(_deck.parse_deck(deck_text), env)
 
     run_dir = _make_run_dir(Path(run_root).expanduser().resolve())
     (run_dir / INPUTS_FILENAME).write_text(deck_text)

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from adept.warpx import deck as _deck
 from adept.warpx import runner
 
 # Resolved from the same env vars the runner itself honors, so the live-binary
@@ -388,27 +389,61 @@ def test_base_warpx_rejects_gpu_aware_single_rank_at_construction(tmp_path: Path
     BaseWarpX({"warpx": {"deck": str(deck), "mpi_ranks": 4}})  # launcher runs keep GPU-aware MPI
 
 
-@pytest.mark.parametrize("q", ['"', "'"])
 @pytest.mark.parametrize("eq", ["=", " =", "= ", " = "])
-def test_single_rank_reads_quoted_amrex_default_init(tmp_path: Path, monkeypatch, q: str, eq: str) -> None:
+def test_single_rank_reads_quoted_amrex_default_init(tmp_path: Path, monkeypatch, eq: str) -> None:
     # e.g. `export AMREX_DEFAULT_INIT='amrex.use_gpu_aware_mpi ="0"'` is valid ParmParse: a quoted false value
     # launches ...
     fake = _write_fake_binary(_bin_dir(tmp_path) / "fake-warpx", _PRINT_MPICH_GPU)
-    monkeypatch.setenv(runner.AMREX_DEFAULT_INIT_VAR, f"amrex.verbose{eq}{q}1{q} {runner.GPU_AWARE_MPI_KEY}{eq}{q}0{q}")
+    monkeypatch.setenv(runner.AMREX_DEFAULT_INIT_VAR, f'amrex.verbose{eq}"1" {runner.GPU_AWARE_MPI_KEY}{eq}"0"')
     result = runner.run_warpx("max_step = 1\n", binary=str(fake), mpi_ranks=1, run_root=tmp_path / "runs")
     assert f"{runner.MPICH_GPU_SUPPORT_VAR}=0" in (result["run_dir"] / "stdout.log").read_text()
     # ... and a quoted true value reaches the GPU-aware-MPI rejection, not a syntax error.
-    monkeypatch.setenv(runner.AMREX_DEFAULT_INIT_VAR, f"{runner.GPU_AWARE_MPI_KEY}{eq}{q}1{q}")
+    monkeypatch.setenv(runner.AMREX_DEFAULT_INIT_VAR, f'{runner.GPU_AWARE_MPI_KEY}{eq}"1"')
     reason = re.escape(f"{runner.GPU_AWARE_MPI_KEY} = '1' (from {runner.AMREX_DEFAULT_INIT_VAR})")
     with pytest.raises(ValueError, match=reason):
         runner.run_warpx("max_step = 1\n", binary=str(fake), mpi_ranks=1, run_root=tmp_path / "runs2")
 
 
-@pytest.mark.parametrize("eq", ["=", " =", "= ", " = "])
-@pytest.mark.parametrize(("value", "rejected"), [('"1"', True), ("'true'", True), ('"0"', False), ("'false'", False)])
-def test_single_rank_reads_quoted_deck_value(tmp_path: Path, value: str, rejected: bool, eq: str) -> None:
+# Raw text AMReX's lexer may read differently from adept's parser: each would otherwise let the preflight read
+# GPU-aware MPI as off while WarpX reads it as on (AMReX: ' is a literal character, a closing " ends the token,
+# # inside a token is literal, [ starts an array/section, key== is key = value).
+_AMREX_LEXING_MISMATCHES = [
+    "amrex.verbose='1 amrex.use_gpu_aware_mpi=1 '",
+    "amrex.use_gpu_aware_mpi='0'",
+    'amrex.verbose="1"amrex.use_gpu_aware_mpi=1',
+    'amrex.verbose=pre"x" amrex.use_gpu_aware_mpi=1',
+    "amrex.verbose=1#c amrex.use_gpu_aware_mpi=1",
+    "[amrex]\nuse_gpu_aware_mpi=1",
+    "amrex.verbose=1 amrex.use_gpu_aware_mpi==1",
+    'amrex.use_gpu_aware_mpi="""0"""',
+]
+
+
+@pytest.mark.parametrize("text", _AMREX_LEXING_MISMATCHES)
+def test_single_rank_rejects_amrex_default_init_lexing_mismatch(tmp_path: Path, monkeypatch, text: str) -> None:
+    monkeypatch.setenv(runner.AMREX_DEFAULT_INIT_VAR, text)
     fake = _write_fake_binary(_bin_dir(tmp_path) / "fake-warpx", _PRINT_MPICH_GPU)
-    deck = f"max_step = 1\n{runner.GPU_AWARE_MPI_KEY}{eq}{value}\n"
+    with pytest.raises(ValueError, match=f"{runner.AMREX_DEFAULT_INIT_VAR}: .*AMReX's ParmParse may read this"):
+        runner.run_warpx("max_step = 1\n", binary=str(fake), mpi_ranks=1, run_root=tmp_path / "runs")
+
+
+@pytest.mark.parametrize("text", _AMREX_LEXING_MISMATCHES)
+def test_single_rank_rejects_raw_deck_lexing_mismatch(tmp_path: Path, text: str) -> None:
+    fake = _write_fake_binary(_bin_dir(tmp_path) / "fake-warpx", _PRINT_MPICH_GPU)
+    with pytest.raises(ValueError, match=r"the deck text: .*AMReX's ParmParse may read this"):
+        runner.run_warpx(f"max_step = 1\n{text}\n", binary=str(fake), mpi_ranks=1, run_root=tmp_path / "runs")
+
+
+@pytest.mark.parametrize("eq", ["=", " =", "= ", " = "])
+@pytest.mark.parametrize(
+    ("value", "parsed", "rejected"),
+    [("1", "1", True), ("true", "true", True), ("0", "0", False), ("false", "false", False)],
+)
+def test_single_rank_reads_quoted_deck_value(tmp_path: Path, value: str, parsed: str, rejected: bool, eq: str) -> None:
+    fake = _write_fake_binary(_bin_dir(tmp_path) / "fake-warpx", _PRINT_MPICH_GPU)
+    deck = f'max_step = 1\n{runner.GPU_AWARE_MPI_KEY}{eq}"{value}"\n'
+    # The definition is read as its own key, not swallowed into max_step's value list.
+    assert _deck.parse_deck(deck) == {"max_step": 1, runner.GPU_AWARE_MPI_KEY: parsed}
     if rejected:
         with pytest.raises(ValueError, match=f"{runner.GPU_AWARE_MPI_KEY} = .* \\(from the deck\\)"):
             runner.run_warpx(deck, binary=str(fake), mpi_ranks=1, run_root=tmp_path / "runs")
