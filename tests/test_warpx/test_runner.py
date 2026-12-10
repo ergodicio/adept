@@ -385,3 +385,28 @@ def test_base_warpx_rejects_gpu_aware_single_rank_at_construction(tmp_path: Path
     with pytest.raises(ValueError, match=runner.GPU_AWARE_MPI_KEY):
         BaseWarpX({"warpx": {"deck": str(deck), "mpi_ranks": 1}})
     BaseWarpX({"warpx": {"deck": str(deck), "mpi_ranks": 4}})  # launcher runs keep GPU-aware MPI
+
+
+@pytest.mark.parametrize("q", ['"', "'"])
+def test_single_rank_reads_quoted_amrex_default_init(tmp_path: Path, monkeypatch, q: str) -> None:
+    # `export AMREX_DEFAULT_INIT='amrex.use_gpu_aware_mpi="0"'` is valid ParmParse: accepted when off ...
+    fake = _write_fake_binary(_bin_dir(tmp_path) / "fake-warpx", _PRINT_MPICH_GPU)
+    monkeypatch.setenv(runner.AMREX_DEFAULT_INIT_VAR, f"amrex.verbose={q}1{q} {runner.GPU_AWARE_MPI_KEY}={q}0{q}")
+    result = runner.run_warpx("max_step = 1\n", binary=str(fake), mpi_ranks=1, run_root=tmp_path / "runs")
+    assert f"{runner.MPICH_GPU_SUPPORT_VAR}=0" in (result["run_dir"] / "stdout.log").read_text()
+    # ... and rejected when on.
+    monkeypatch.setenv(runner.AMREX_DEFAULT_INIT_VAR, f"{runner.GPU_AWARE_MPI_KEY}={q}1{q}")
+    with pytest.raises(ValueError, match=runner.AMREX_DEFAULT_INIT_VAR):
+        runner.run_warpx("max_step = 1\n", binary=str(fake), mpi_ranks=1, run_root=tmp_path / "runs2")
+
+
+@pytest.mark.parametrize(("value", "rejected"), [('"1"', True), ("'true'", True), ('"0"', False), ("'false'", False)])
+def test_single_rank_reads_quoted_deck_value(tmp_path: Path, value: str, rejected: bool) -> None:
+    fake = _write_fake_binary(_bin_dir(tmp_path) / "fake-warpx", _PRINT_MPICH_GPU)
+    deck = f"max_step = 1\n{runner.GPU_AWARE_MPI_KEY}={value}\n"
+    if rejected:
+        with pytest.raises(ValueError, match=runner.GPU_AWARE_MPI_KEY):
+            runner.run_warpx(deck, binary=str(fake), mpi_ranks=1, run_root=tmp_path / "runs")
+    else:
+        result = runner.run_warpx(deck, binary=str(fake), mpi_ranks=1, run_root=tmp_path / "runs")
+        assert result["exit_code"] == 0

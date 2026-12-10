@@ -45,6 +45,20 @@ def test_glued_key_value_and_comments() -> None:
     assert parsed == {"max_step": 42, "warpx.cfl": 0.9}
 
 
+@pytest.mark.parametrize("q", ['"', "'"])
+def test_quoted_value_glued_to_key(q: str) -> None:
+    # Valid ParmParse (AMREX_DEFAULT_INIT, command-line overrides): the quote opens right after "key=".
+    parsed = _deck.parse_deck(f"amrex.use_gpu_aware_mpi={q}0{q} e.f(x,y,z)={q}n0 * exp(z / Ln){q}\nmax_step=1\n")
+    assert parsed == {"amrex.use_gpu_aware_mpi": "0", "e.f(x,y,z)": "n0 * exp(z / Ln)", "max_step": 1}
+    assert parsed == _deck.parse_deck(_deck.render_deck(parsed))
+
+
+def test_quote_after_double_equals_is_not_split() -> None:
+    # Only a complete "key=" before the quote is split off; "a==" stays one token with the quoted text.
+    tokens = _deck._tokenize('k = a=="b"')
+    assert tokens[-1] == ("a==b", True)
+
+
 def test_repeated_key_last_wins_keeps_position() -> None:
     parsed = _deck.parse_deck("a.x = 1\nb.y = 2\na.x = 3\n")
     assert parsed == {"a.x": 3, "b.y": 2}
