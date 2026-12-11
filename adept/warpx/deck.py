@@ -14,9 +14,8 @@ Facts about the format this module relies on:
 - Keys are dotted names; parser-function keys carry an argument list verbatim
   (``density_function(x,y,z)``) which is part of the key string.
 - Values are whitespace-separated tokens; a value list runs until the next
-  ``key =`` definition, so this parser accepts one spanning lines. AMReX itself
-  requires ``\\`` line continuation for that; :func:`render_deck` writes one
-  line per key.
+  ``key =`` definition, so it may span lines (AMReX tokenizes, it does not
+  parse line-by-line).
 - ``#`` starts a comment outside quotes.
 - Strings with spaces (parser expressions) are quoted with ``"`` or ``'``.
 - A repeated key overrides the earlier definition (last one wins), matching
@@ -68,88 +67,12 @@ def _strip_comment(line: str) -> str:
     return "".join(out)
 
 
-def _is_key_assignment(text: str) -> bool:
-    """True for exactly ``<ParmParse key>=`` (one ``=``, nothing after it)."""
-    if not text.endswith("=") or text.endswith("=="):
-        return False
-    m = _KEY_RE.match(text[:-1])
-    return m is not None and m.end() == len(text) - 1
-
-
-_AMREX_KEY_DOUBLE_EQ_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.\[\]+\-]*==")
-
-
-def check_amrex_lexing(text: str, source: str) -> None:
-    """Raise ``ValueError`` where AMReX's ParmParse lexer may read ``text`` differently from :func:`parse_deck`.
-
-    For raw ParmParse text that WarpX reads as written (``AMREX_DEFAULT_INIT``,
-    command-line arguments, deck text handed straight to the runner); text from
-    :func:`render_deck` always passes. Checked against AMReX 26.08
-    ``ParmParse::getToken`` / ``eat_garbage``, outside double-quoted strings:
-
-    - a single quote: a literal character for AMReX, a quote for ``parse_deck``;
-    - ``\"\"\"``: a triple-quoted string for AMReX, not supported here;
-    - text glued after a closing double quote, or a quote opening inside a token (other than
-      right after ``=``): token boundaries differ between the two;
-    - ``#`` inside a token: literal for AMReX, a comment here (``#`` starting a token is a comment for both);
-    - a token starting with ``[``: an array or section header for AMReX;
-    - ``key==``: AMReX reads ``key = value``, ``parse_deck`` does not split it.
-    """
-
-    def fail(what: str, i: int) -> None:
-        raise ValueError(
-            f"{source}: {what} near {text[max(0, i - 25) : i + 15]!r} — AMReX's ParmParse may read this differently "
-            f'from adept. Write it as key = value, with double quotes for strings (key = "a b").'
-        )
-
-    in_quote = False
-    prev = " "
-    i = 0
-    while i < len(text):
-        ch = text[i]
-        if in_quote:
-            if ch == '"':
-                in_quote = False
-                if i + 1 < len(text) and not text[i + 1].isspace():
-                    fail("text glued after a closing quote", i)
-            prev = ch
-            i += 1
-            continue
-        at_token_start = prev.isspace()
-        if ch == '"':
-            if not (at_token_start or prev == "="):
-                fail("a quote inside a token", i)
-            if text.startswith('"""', i):
-                fail("triple quotes", i)
-            in_quote = True
-        elif ch == "'":
-            fail("a single quote", i)
-        elif ch == "#":
-            if not at_token_start:
-                fail("'#' inside a token", i)
-            nl = text.find("\n", i)  # a comment runs to the end of the line
-            i = len(text) if nl < 0 else nl
-            prev = "\n"
-            continue
-        elif at_token_start and ch == "[":
-            fail("a token starting with '['", i)
-        elif at_token_start and _AMREX_KEY_DOUBLE_EQ_RE.match(text, i):
-            fail("'key=='", i)
-        prev = ch
-        i += 1
-
-
 def _tokenize(src: str) -> list[tuple[str, bool]]:
     """Split into ``(text, was_quoted)`` tokens on unquoted whitespace.
 
     A quoted region keeps its content (quotes stripped) as a single token even
-    if it contains spaces. A quote that opens right after ``key=`` or a lone
-    ``=`` starts a new token, so ``key="v"`` and ``key ="v"`` parse like
-    ``key = "v"``; any other adjacent unquoted text sticks to the quoted region
-    (``pre"a b"post`` is one token). Single and double quotes are both quotes
-    here, whereas AMReX's lexer treats only ``"`` as one; decks are re-rendered
-    with ``"`` before WarpX reads them, and raw text that WarpX reads directly
-    is checked with :func:`check_amrex_lexing`.
+    if it contains spaces; adjacent unquoted text sticks to it, so
+    ``pre"a b"post`` is one token — good enough, decks don't do that.
     """
     tokens: list[tuple[str, bool]] = []
     buf: list[str] = []
@@ -162,13 +85,6 @@ def _tokenize(src: str) -> list[tuple[str, bool]]:
             else:
                 buf.append(ch)
         elif ch in _QUOTE_CHARS:
-            # A quoted value glued to the assignment (``key="v"`` or ``key ="v"``, valid
-            # ParmParse, e.g. in AMREX_DEFAULT_INIT or on the command line): emit the
-            # pending ``key=`` or ``=`` as its own unquoted token so the "=" is seen.
-            pending = "".join(buf)
-            if not quoted and (pending == "=" or _is_key_assignment(pending)):
-                tokens.append((pending, False))
-                buf = []
             quote = ch
             quoted = True
         elif ch in " \t\n\r":

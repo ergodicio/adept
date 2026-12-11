@@ -33,13 +33,6 @@ class BaseWarpX(ADEPTModule):
         if overrides:
             _deck.merge_overrides(self._deck, overrides)
 
-        mpi_ranks = int(warpx_cfg.get("mpi_ranks", 1))
-        if mpi_ranks < 1:
-            raise ValueError(f"BaseWarpX: warpx.mpi_ranks must be >= 1, got {mpi_ranks}")
-        if mpi_ranks == 1:
-            # Fail before units, parameters or outputs are logged; run_warpx checks again at launch.
-            _runner.single_rank_mpi_env(self._deck)
-
         # Surface the parsed (post-override) deck inside cfg so adept's
         # log_params picks every parameter up as a flat MLflow param. The raw
         # overrides dict is popped above; the applied values now live verbatim

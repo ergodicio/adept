@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import os
-import re
 from pathlib import Path
 
 import pytest
 
-from adept.warpx import deck as _deck
 from adept.warpx import runner
 
 # Resolved from the same env vars the runner itself honors, so the live-binary
@@ -255,198 +253,34 @@ def test_run_warpx_smoke_deck_live(tmp_path: Path) -> None:
     assert (result["run_dir"] / "warpx_used_inputs").exists()
 
 
-# --- single-rank runs: MPICH GPU support off (GTL /dev/shm setup-file collision) ---------------
+# --- single-rank runs: MPICH GPU support off, GPU-aware MPI pinned off (see runner.SINGLE_RANK_ENV) ---
 
-_PRINT_MPICH_GPU = f'echo "{runner.MPICH_GPU_SUPPORT_VAR}=${{{runner.MPICH_GPU_SUPPORT_VAR}-unset}}"; exit 0'
-
-
-def _bin_dir(tmp_path: Path) -> Path:
-    d = tmp_path / "bin"
-    d.mkdir(exist_ok=True)
-    return d
+_PRINT_LAUNCH = 'echo "MPICH_GPU_SUPPORT_ENABLED=${MPICH_GPU_SUPPORT_ENABLED-unset}"; echo "ARGS=$*"; exit 0'
 
 
-def test_single_rank_turns_mpich_gpu_support_off(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv(runner.MPICH_GPU_SUPPORT_VAR, "1")  # what Perlmutter's gpu module exports
-    fake = _write_fake_binary(_bin_dir(tmp_path) / "fake-warpx", _PRINT_MPICH_GPU)
-    result = runner.run_warpx("max_step = 1\n", binary=str(fake), mpi_ranks=1, run_root=tmp_path / "runs")
-    assert result["exit_code"] == 0
-    assert f"{runner.MPICH_GPU_SUPPORT_VAR}=0" in (result["run_dir"] / "stdout.log").read_text()
-
-
-def test_multi_rank_keeps_inherited_mpich_gpu_support(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv(runner.MPICH_GPU_SUPPORT_VAR, "1")
-    bins = _bin_dir(tmp_path)
-    fake = _write_fake_binary(bins / "fake-warpx", _PRINT_MPICH_GPU)
-    launcher = _write_fake_binary(bins / "fake-srun", 'shift 2; exec "$@"')  # drop "-n N"
-    deck = f"max_step = 1\n{runner.GPU_AWARE_MPI_KEY} = 1\n"  # allowed with a launcher
-    result = runner.run_warpx(deck, binary=str(fake), mpi_ranks=2, launcher=str(launcher), run_root=tmp_path / "runs")
-    assert result["exit_code"] == 0
-    assert f"{runner.MPICH_GPU_SUPPORT_VAR}=1" in (result["run_dir"] / "stdout.log").read_text()
-
-
-@pytest.mark.parametrize("value", ["1", "true", "TRUE", "t", "T", "2", "1.0", "1e0"])
-def test_single_rank_rejects_gpu_aware_mpi_on(tmp_path: Path, value: str) -> None:
-    fake = _write_fake_binary(_bin_dir(tmp_path) / "fake-warpx", _PRINT_MPICH_GPU)
-    run_root = tmp_path / "runs"
-    with pytest.raises(ValueError, match=runner.GPU_AWARE_MPI_KEY):
-        runner.run_warpx(
-            f"max_step = 1\n{runner.GPU_AWARE_MPI_KEY} = {value}\n",
-            binary=str(fake),
-            mpi_ranks=1,
-            run_root=run_root,
-        )
-    assert not run_root.exists() or not any(run_root.iterdir())  # rejected before a run dir exists
-
-
-@pytest.mark.parametrize("value", ["0", "false", "False", "f", "F", "0.0"])
-def test_single_rank_accepts_gpu_aware_mpi_off(tmp_path: Path, value: str) -> None:
-    fake = _write_fake_binary(_bin_dir(tmp_path) / "fake-warpx", _PRINT_MPICH_GPU)
+def test_single_rank_turns_mpi_gpu_support_off(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("MPICH_GPU_SUPPORT_ENABLED", "1")  # what Perlmutter's gpu module exports
+    fake = _write_fake_binary(tmp_path / "fake-warpx", _PRINT_LAUNCH)
     result = runner.run_warpx(
-        f"max_step = 1\n{runner.GPU_AWARE_MPI_KEY} = {value}\n",
+        "max_step = 1\namrex.use_gpu_aware_mpi = 1\n",
         binary=str(fake),
         mpi_ranks=1,
         run_root=tmp_path / "runs",
+        env={"MPICH_GPU_SUPPORT_ENABLED": "1"},
     )
-    assert f"{runner.MPICH_GPU_SUPPORT_VAR}=0" in (result["run_dir"] / "stdout.log").read_text()
+    assert result["exit_code"] == 0
+    assert result["cmd"] == [str(fake.resolve()), runner.INPUTS_FILENAME, "amrex.use_gpu_aware_mpi=0"]
+    out = (result["run_dir"] / "stdout.log").read_text().splitlines()
+    assert out == ["MPICH_GPU_SUPPORT_ENABLED=0", f"ARGS={runner.INPUTS_FILENAME} amrex.use_gpu_aware_mpi=0"]
 
 
-def test_single_rank_rejects_unreadable_gpu_aware_mpi(tmp_path: Path) -> None:
-    fake = _write_fake_binary(_bin_dir(tmp_path) / "fake-warpx", _PRINT_MPICH_GPU)
-    with pytest.raises(ValueError, match="as a bool"):
-        runner.run_warpx(
-            f"max_step = 1\n{runner.GPU_AWARE_MPI_KEY} = yes\n", binary=str(fake), mpi_ranks=1, run_root=tmp_path
-        )
-
-
-def test_single_rank_rejects_explicit_env_gpu_support(tmp_path: Path) -> None:
-    fake = _write_fake_binary(_bin_dir(tmp_path) / "fake-warpx", _PRINT_MPICH_GPU)
-    with pytest.raises(ValueError, match=runner.MPICH_GPU_SUPPORT_VAR):
-        runner.run_warpx(
-            "max_step = 1\n",
-            binary=str(fake),
-            mpi_ranks=1,
-            run_root=tmp_path / "runs",
-            env={runner.MPICH_GPU_SUPPORT_VAR: "1"},
-        )
-
-
-def test_single_rank_accepts_explicit_env_gpu_support_off(tmp_path: Path) -> None:
-    fake = _write_fake_binary(_bin_dir(tmp_path) / "fake-warpx", _PRINT_MPICH_GPU)
+def test_multi_rank_keeps_mpi_gpu_support(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("MPICH_GPU_SUPPORT_ENABLED", "1")
+    fake = _write_fake_binary(tmp_path / "fake-warpx", _PRINT_LAUNCH)
+    launcher = _write_fake_binary(tmp_path / "fake-srun", 'shift 2; exec "$@"')  # drop "-n N"
     result = runner.run_warpx(
-        "max_step = 1\n",
-        binary=str(fake),
-        mpi_ranks=1,
-        run_root=tmp_path / "runs",
-        env={runner.MPICH_GPU_SUPPORT_VAR: "0"},
+        "max_step = 1\n", binary=str(fake), mpi_ranks=2, launcher=str(launcher), run_root=tmp_path / "runs"
     )
-    assert f"{runner.MPICH_GPU_SUPPORT_VAR}=0" in (result["run_dir"] / "stdout.log").read_text()
-
-
-@pytest.mark.parametrize("ranks", [0, -1])
-def test_run_warpx_rejects_mpi_ranks_below_one(tmp_path: Path, ranks: int) -> None:
-    fake = _write_fake_binary(_bin_dir(tmp_path) / "fake-warpx", _PRINT_MPICH_GPU)
-    with pytest.raises(ValueError, match="mpi_ranks"):
-        runner.run_warpx("max_step = 1\n", binary=str(fake), mpi_ranks=ranks, run_root=tmp_path / "runs")
-
-
-def test_single_rank_rejects_gpu_aware_mpi_from_amrex_default_init(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv(runner.AMREX_DEFAULT_INIT_VAR, f"amrex.verbose=1 {runner.GPU_AWARE_MPI_KEY}=1")
-    fake = _write_fake_binary(_bin_dir(tmp_path) / "fake-warpx", _PRINT_MPICH_GPU)
-    with pytest.raises(ValueError, match=runner.AMREX_DEFAULT_INIT_VAR):
-        runner.run_warpx("max_step = 1\n", binary=str(fake), mpi_ranks=1, run_root=tmp_path / "runs")
-
-
-def test_single_rank_rejects_gpu_aware_mpi_from_explicit_env_default_init(tmp_path: Path) -> None:
-    fake = _write_fake_binary(_bin_dir(tmp_path) / "fake-warpx", _PRINT_MPICH_GPU)
-    with pytest.raises(ValueError, match=runner.AMREX_DEFAULT_INIT_VAR):
-        runner.run_warpx(
-            "max_step = 1\n",
-            binary=str(fake),
-            mpi_ranks=1,
-            run_root=tmp_path / "runs",
-            env={runner.AMREX_DEFAULT_INIT_VAR: f"{runner.GPU_AWARE_MPI_KEY}=true"},
-        )
-
-
-def test_single_rank_deck_overrides_amrex_default_init(tmp_path: Path, monkeypatch) -> None:
-    # AMReX reads AMREX_DEFAULT_INIT before the inputs file, so the deck's later definition wins.
-    monkeypatch.setenv(runner.AMREX_DEFAULT_INIT_VAR, f"{runner.GPU_AWARE_MPI_KEY}=1")
-    fake = _write_fake_binary(_bin_dir(tmp_path) / "fake-warpx", _PRINT_MPICH_GPU)
-    result = runner.run_warpx(
-        f"max_step = 1\n{runner.GPU_AWARE_MPI_KEY} = 0\n", binary=str(fake), mpi_ranks=1, run_root=tmp_path / "runs"
-    )
-    assert f"{runner.MPICH_GPU_SUPPORT_VAR}=0" in (result["run_dir"] / "stdout.log").read_text()
-
-
-def test_base_warpx_rejects_gpu_aware_single_rank_at_construction(tmp_path: Path) -> None:
-    from adept.warpx.base import BaseWarpX
-
-    deck = tmp_path / "inputs"
-    deck.write_text(SMOKE_DECK.read_text() + f"\n{runner.GPU_AWARE_MPI_KEY} = 1\n")
-    with pytest.raises(ValueError, match=runner.GPU_AWARE_MPI_KEY):
-        BaseWarpX({"warpx": {"deck": str(deck), "mpi_ranks": 1}})
-    BaseWarpX({"warpx": {"deck": str(deck), "mpi_ranks": 4}})  # launcher runs keep GPU-aware MPI
-
-
-@pytest.mark.parametrize("eq", ["=", " =", "= ", " = "])
-def test_single_rank_reads_quoted_amrex_default_init(tmp_path: Path, monkeypatch, eq: str) -> None:
-    # e.g. `export AMREX_DEFAULT_INIT='amrex.use_gpu_aware_mpi ="0"'` is valid ParmParse: a quoted false value
-    # launches ...
-    fake = _write_fake_binary(_bin_dir(tmp_path) / "fake-warpx", _PRINT_MPICH_GPU)
-    monkeypatch.setenv(runner.AMREX_DEFAULT_INIT_VAR, f'amrex.verbose{eq}"1" {runner.GPU_AWARE_MPI_KEY}{eq}"0"')
-    result = runner.run_warpx("max_step = 1\n", binary=str(fake), mpi_ranks=1, run_root=tmp_path / "runs")
-    assert f"{runner.MPICH_GPU_SUPPORT_VAR}=0" in (result["run_dir"] / "stdout.log").read_text()
-    # ... and a quoted true value reaches the GPU-aware-MPI rejection, not a syntax error.
-    monkeypatch.setenv(runner.AMREX_DEFAULT_INIT_VAR, f'{runner.GPU_AWARE_MPI_KEY}{eq}"1"')
-    reason = re.escape(f"{runner.GPU_AWARE_MPI_KEY} = '1' (from {runner.AMREX_DEFAULT_INIT_VAR})")
-    with pytest.raises(ValueError, match=reason):
-        runner.run_warpx("max_step = 1\n", binary=str(fake), mpi_ranks=1, run_root=tmp_path / "runs2")
-
-
-# Raw text AMReX's lexer may read differently from adept's parser: each would otherwise let the preflight read
-# GPU-aware MPI as off while WarpX reads it as on (AMReX: ' is a literal character, a closing " ends the token,
-# # inside a token is literal, [ starts an array/section, key== is key = value).
-_AMREX_LEXING_MISMATCHES = [
-    "amrex.verbose='1 amrex.use_gpu_aware_mpi=1 '",
-    "amrex.use_gpu_aware_mpi='0'",
-    'amrex.verbose="1"amrex.use_gpu_aware_mpi=1',
-    'amrex.verbose=pre"x" amrex.use_gpu_aware_mpi=1',
-    "amrex.verbose=1#c amrex.use_gpu_aware_mpi=1",
-    "[amrex]\nuse_gpu_aware_mpi=1",
-    "amrex.verbose=1 amrex.use_gpu_aware_mpi==1",
-    'amrex.use_gpu_aware_mpi="""0"""',
-]
-
-
-@pytest.mark.parametrize("text", _AMREX_LEXING_MISMATCHES)
-def test_single_rank_rejects_amrex_default_init_lexing_mismatch(tmp_path: Path, monkeypatch, text: str) -> None:
-    monkeypatch.setenv(runner.AMREX_DEFAULT_INIT_VAR, text)
-    fake = _write_fake_binary(_bin_dir(tmp_path) / "fake-warpx", _PRINT_MPICH_GPU)
-    with pytest.raises(ValueError, match=f"{runner.AMREX_DEFAULT_INIT_VAR}: .*AMReX's ParmParse may read this"):
-        runner.run_warpx("max_step = 1\n", binary=str(fake), mpi_ranks=1, run_root=tmp_path / "runs")
-
-
-@pytest.mark.parametrize("text", _AMREX_LEXING_MISMATCHES)
-def test_single_rank_rejects_raw_deck_lexing_mismatch(tmp_path: Path, text: str) -> None:
-    fake = _write_fake_binary(_bin_dir(tmp_path) / "fake-warpx", _PRINT_MPICH_GPU)
-    with pytest.raises(ValueError, match=r"the deck text: .*AMReX's ParmParse may read this"):
-        runner.run_warpx(f"max_step = 1\n{text}\n", binary=str(fake), mpi_ranks=1, run_root=tmp_path / "runs")
-
-
-@pytest.mark.parametrize("eq", ["=", " =", "= ", " = "])
-@pytest.mark.parametrize(
-    ("value", "parsed", "rejected"),
-    [("1", "1", True), ("true", "true", True), ("0", "0", False), ("false", "false", False)],
-)
-def test_single_rank_reads_quoted_deck_value(tmp_path: Path, value: str, parsed: str, rejected: bool, eq: str) -> None:
-    fake = _write_fake_binary(_bin_dir(tmp_path) / "fake-warpx", _PRINT_MPICH_GPU)
-    deck = f'max_step = 1\n{runner.GPU_AWARE_MPI_KEY}{eq}"{value}"\n'
-    # The definition is read as its own key, not swallowed into max_step's value list.
-    assert _deck.parse_deck(deck) == {"max_step": 1, runner.GPU_AWARE_MPI_KEY: parsed}
-    if rejected:
-        with pytest.raises(ValueError, match=f"{runner.GPU_AWARE_MPI_KEY} = .* \\(from the deck\\)"):
-            runner.run_warpx(deck, binary=str(fake), mpi_ranks=1, run_root=tmp_path / "runs")
-    else:
-        result = runner.run_warpx(deck, binary=str(fake), mpi_ranks=1, run_root=tmp_path / "runs")
-        assert result["exit_code"] == 0
+    assert result["exit_code"] == 0
+    out = (result["run_dir"] / "stdout.log").read_text().splitlines()
+    assert out == ["MPICH_GPU_SUPPORT_ENABLED=1", f"ARGS={runner.INPUTS_FILENAME}"]

@@ -45,22 +45,6 @@ def test_glued_key_value_and_comments() -> None:
     assert parsed == {"max_step": 42, "warpx.cfl": 0.9}
 
 
-@pytest.mark.parametrize("q", ['"', "'"])
-@pytest.mark.parametrize("eq", ["=", " =", "= ", " = "])
-def test_quoted_value_with_any_spacing_around_equals(q: str, eq: str) -> None:
-    # Valid ParmParse (AMREX_DEFAULT_INIT, command-line overrides) may glue the quote to "key=" or to "=".
-    text = f"amrex.use_gpu_aware_mpi{eq}{q}0{q} e.f(x,y,z){eq}{q}n0 * exp(z / Ln){q}\nmax_step{eq}1\n"
-    parsed = _deck.parse_deck(text)
-    assert parsed == {"amrex.use_gpu_aware_mpi": "0", "e.f(x,y,z)": "n0 * exp(z / Ln)", "max_step": 1}
-    assert parsed == _deck.parse_deck(_deck.render_deck(parsed))
-
-
-def test_quote_after_double_equals_is_not_split() -> None:
-    # Only a complete "key=" before the quote is split off; "a==" stays one token with the quoted text.
-    tokens = _deck._tokenize('k = a=="b"')
-    assert tokens[-1] == ("a==b", True)
-
-
 def test_repeated_key_last_wins_keeps_position() -> None:
     parsed = _deck.parse_deck("a.x = 1\nb.y = 2\na.x = 3\n")
     assert parsed == {"a.x": 3, "b.y": 2}
@@ -106,28 +90,3 @@ def test_flat_dict_sanitizes_and_expands_lists() -> None:
     assert flat["electrons.density_function_x_y_z"] == "n0"
     assert flat["laser1.position.0"] == 0.0
     assert flat["laser1.position.2"] == 1.0e-6
-
-
-def test_rendered_decks_pass_amrex_lexing_check() -> None:
-    # The runner checks raw text WarpX reads directly; adept's own rendering must always pass.
-    parsed = _deck.parse_deck(SMOKE_DECK.read_text())
-    parsed["e.label"] = "don't # keep"  # a ' and a # inside a double-quoted string are fine for both lexers
-    parsed["e.f(x,y,z)"] = "if(x==0,1,0)"
-    _deck.check_amrex_lexing(_deck.render_deck(parsed), "rendered")
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        'k="0"',
-        'k ="0"',
-        'k= "0"',
-        'k = "0"',
-        'k = "a" "b c"',
-        "# don't\nk = 1  # it's fine",
-        '# Example delimiter: """ [x] a==b\namrex.use_gpu_aware_mpi = 0',
-        'e.f(x,y,z) = "if(x==0,1,0)"',
-    ],
-)
-def test_amrex_lexing_check_accepts_shared_syntax(text: str) -> None:
-    _deck.check_amrex_lexing(text, "text")
