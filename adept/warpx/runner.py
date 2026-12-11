@@ -39,6 +39,28 @@ INPUTS_FILENAME = "inputs"
 # aborted in ReadParameters.
 USED_INPUTS_DEFAULT = "warpx_used_inputs"
 
+# Single-rank WarpX starts without a launcher, so Cray MPICH initializes as a
+# singleton. With MPICH GPU support on (Perlmutter's `gpu` module exports
+# MPICH_GPU_SUPPORT_ENABLED=1), MPI_Init sets up its GPU transport layer (GTL)
+# through /dev/shm/gtl-shared-mem-setup-kvs_-<uid>.tmp: the same file for every
+# singleton the user runs on the node (an `srun` step gets a per-step name). Each
+# process opens it without O_EXCL, truncates it to 0 and back to 68 bytes, maps it
+# and writes into the mapping, so a second single-rank WarpX starting at the same
+# moment can truncate the file under the first one's mapping. The first one then
+# dies with SIGBUS (exit status -7) before WarpX prints anything. In debug-queue
+# tests on freshly allocated Perlmutter nodes, 8 of 124 simultaneous starts died
+# this way and none of 120 with GPU support off (MLflow experiment 189210); the
+# occasional production start-up failures match this signature but were not
+# captured directly.
+#
+# One rank has no other rank to send GPU buffers to, so single-rank runs turn
+# MPICH GPU support off and pin AMReX's GPU-aware MPI off to match. The pin is a
+# command-line definition: AMReX reads the command line after AMREX_DEFAULT_INIT
+# and the inputs file, and the last definition wins, so it holds whatever the
+# deck or environment says.
+SINGLE_RANK_ENV = {"MPICH_GPU_SUPPORT_ENABLED": "0"}
+SINGLE_RANK_ARGS = ["amrex.use_gpu_aware_mpi=0"]
+
 # Tokens WarpX/AMReX print on aborts/assertions/signal handlers, matched
 # lowercased. "### error" is WarpX's own WARPX_ABORT/ASSERT banner prefix
 # ("### ERROR   : ", ablastr TextMsg); the rest come from AMReX. Only
@@ -222,6 +244,9 @@ def run_warpx(
     merged_env = os.environ.copy()
     if env:
         merged_env.update(env)
+    if mpi_ranks <= 1:  # see SINGLE_RANK_ENV
+        merged_env.update(SINGLE_RANK_ENV)
+        cmd.extend(SINGLE_RANK_ARGS)
 
     stdout_path = run_dir / "stdout.log"
     stderr_path = run_dir / "stderr.log"

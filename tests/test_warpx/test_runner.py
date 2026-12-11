@@ -251,3 +251,36 @@ def test_run_warpx_smoke_deck_live(tmp_path: Path) -> None:
     )
     assert result["exit_code"] == 0
     assert (result["run_dir"] / "warpx_used_inputs").exists()
+
+
+# --- single-rank runs: MPICH GPU support off, GPU-aware MPI pinned off (see runner.SINGLE_RANK_ENV) ---
+
+_PRINT_LAUNCH = 'echo "MPICH_GPU_SUPPORT_ENABLED=${MPICH_GPU_SUPPORT_ENABLED-unset}"; echo "ARGS=$*"; exit 0'
+
+
+def test_single_rank_turns_mpi_gpu_support_off(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("MPICH_GPU_SUPPORT_ENABLED", "1")  # what Perlmutter's gpu module exports
+    fake = _write_fake_binary(tmp_path / "fake-warpx", _PRINT_LAUNCH)
+    result = runner.run_warpx(
+        "max_step = 1\namrex.use_gpu_aware_mpi = 1\n",
+        binary=str(fake),
+        mpi_ranks=1,
+        run_root=tmp_path / "runs",
+        env={"MPICH_GPU_SUPPORT_ENABLED": "1"},
+    )
+    assert result["exit_code"] == 0
+    assert result["cmd"] == [str(fake.resolve()), runner.INPUTS_FILENAME, "amrex.use_gpu_aware_mpi=0"]
+    out = (result["run_dir"] / "stdout.log").read_text().splitlines()
+    assert out == ["MPICH_GPU_SUPPORT_ENABLED=0", f"ARGS={runner.INPUTS_FILENAME} amrex.use_gpu_aware_mpi=0"]
+
+
+def test_multi_rank_keeps_mpi_gpu_support(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("MPICH_GPU_SUPPORT_ENABLED", "1")
+    fake = _write_fake_binary(tmp_path / "fake-warpx", _PRINT_LAUNCH)
+    launcher = _write_fake_binary(tmp_path / "fake-srun", 'shift 2; exec "$@"')  # drop "-n N"
+    result = runner.run_warpx(
+        "max_step = 1\n", binary=str(fake), mpi_ranks=2, launcher=str(launcher), run_root=tmp_path / "runs"
+    )
+    assert result["exit_code"] == 0
+    out = (result["run_dir"] / "stdout.log").read_text().splitlines()
+    assert out == ["MPICH_GPU_SUPPORT_ENABLED=1", f"ARGS={runner.INPUTS_FILENAME}"]

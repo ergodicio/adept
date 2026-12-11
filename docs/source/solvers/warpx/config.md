@@ -34,7 +34,7 @@ warpx:
 | `deck` | string | Path to the native WarpX inputs file, repo-relative or absolute (required). This file is parsed, optionally patched by `overrides`, re-rendered to `inputs` in the run directory, and every key is logged to MLflow. |
 | `reference_density` | string \| float | Physical reference density that fixes the normalization used for MLflow comparability and (in M2+) for converting diagnostics to code units. A pint-parsable string (`"9.05e21 /cc"`) or a bare number interpreted as cm^-3 (the OSIRIS `simulation.n0` convention). Falls back to the deck's `my_constants.n0` interpreted as SI m^-3. |
 | `binary` | string | Path to the built WarpX executable. Optional — see [Binary resolution](#binary-resolution). |
-| `mpi_ranks` | int | `1` runs the binary directly; `>1` launches `<mpi_launcher> -n N` (default `1`) |
+| `mpi_ranks` | int | `1` runs the binary directly, with MPI GPU support off (see [Single-rank runs](#single-rank-runs)); `>1` launches `<mpi_launcher> -n N` (default `1`) |
 | `mpi_launcher` | string | Launcher for `mpi_ranks > 1` (default `srun`; use `mpirun` locally) |
 | `extra_mpi_args` | list[string] | Extra arguments passed to the launcher, e.g. `["--gpus-per-task=1"]` |
 | `run_root` | string | Parent directory for per-run working dirs (default `./checkpoints`) |
@@ -42,6 +42,17 @@ warpx:
 
 > **Note on `run_root`:** as with the OSIRIS wrapper, the default sits inside `checkpoints/`
 > deliberately — sync scripts exclude it, so in-flight and finished WarpX outputs survive a sync.
+
+### Single-rank runs
+
+A run with `mpi_ranks: 1` starts WarpX without a launcher, so Cray MPICH starts as a singleton.
+With MPICH GPU support on, simultaneous singleton starts on one node share one setup file in
+`/dev/shm` and can kill each other at start-up with SIGBUS (WarpX exit status -7, empty logs).
+One rank has no other rank to send GPU buffers to, so the runner always launches single-rank
+runs with `MPICH_GPU_SUPPORT_ENABLED=0` in the environment and `amrex.use_gpu_aware_mpi=0` on
+the WarpX command line. AMReX reads the command line last, so this overrides any value in the
+deck, `overrides` or `AMREX_DEFAULT_INIT`. If `binary` is a wrapper script, it must not set
+`MPICH_GPU_SUPPORT_ENABLED` back to 1. Runs with `mpi_ranks > 1` keep the inherited settings.
 
 ### Binary resolution
 

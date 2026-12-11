@@ -45,6 +45,26 @@ def test_glued_key_value_and_comments() -> None:
     assert parsed == {"max_step": 42, "warpx.cfl": 0.9}
 
 
+@pytest.mark.parametrize("eq", ["=", " =", "= ", " = "])
+def test_quoted_value_with_any_spacing_around_equals(eq: str) -> None:
+    # Valid ParmParse may glue the quote to "key=" or to "=". Before the fix, a glued value after
+    # another definition was appended to that definition's values and its key was lost.
+    text = f'a = 1\ne.f(x,y,z){eq}"n0 * exp(z / Ln)" amr.max_level{eq}"0"\nmax_step{eq}1\n'
+    parsed = _deck.parse_deck(text)
+    assert parsed == {"a": 1, "e.f(x,y,z)": "n0 * exp(z / Ln)", "amr.max_level": "0", "max_step": 1}
+    assert parsed == _deck.parse_deck(_deck.render_deck(parsed))
+
+
+def test_glued_quoted_value_as_first_definition() -> None:
+    assert _deck.parse_deck('b="x"\n') == {"b": "x"}
+
+
+def test_quote_after_double_equals_is_not_split() -> None:
+    # Only a complete "key=" before the quote is split off; "a==" stays one token with the quoted text.
+    tokens = _deck._tokenize('k = a=="b"')
+    assert tokens[-1] == ("a==b", True)
+
+
 def test_repeated_key_last_wins_keeps_position() -> None:
     parsed = _deck.parse_deck("a.x = 1\nb.y = 2\na.x = 3\n")
     assert parsed == {"a.x": 3, "b.y": 2}

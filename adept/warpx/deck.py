@@ -67,6 +67,14 @@ def _strip_comment(line: str) -> str:
     return "".join(out)
 
 
+def _is_key_assignment(text: str) -> bool:
+    """True for exactly ``<ParmParse key>=`` (one ``=``, nothing after it)."""
+    if not text.endswith("=") or text.endswith("=="):
+        return False
+    m = _KEY_RE.match(text[:-1])
+    return m is not None and m.end() == len(text) - 1
+
+
 def _tokenize(src: str) -> list[tuple[str, bool]]:
     """Split into ``(text, was_quoted)`` tokens on unquoted whitespace.
 
@@ -85,6 +93,13 @@ def _tokenize(src: str) -> list[tuple[str, bool]]:
             else:
                 buf.append(ch)
         elif ch in _QUOTE_CHARS:
+            # A quoted value glued to the assignment (``key="v"`` or ``key ="v"``, valid
+            # ParmParse): emit the pending ``key=`` or ``=`` as its own unquoted token so
+            # the "=" is seen. Otherwise ``a = 1`` then ``b="x"`` reads as a = [1, "b=x"].
+            pending = "".join(buf)
+            if not quoted and (pending == "=" or _is_key_assignment(pending)):
+                tokens.append((pending, False))
+                buf = []
             quote = ch
             quoted = True
         elif ch in " \t\n\r":
