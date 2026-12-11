@@ -23,7 +23,8 @@ adept post-processing of a segmented run can be compared with the real run.
 Test knobs (environment): FAKE_WARPX_STEP_SLEEP (s per step),
 FAKE_WARPX_STARTUP (s before handlers are installed), FAKE_WARPX_CRASH_AT
 (exit 3 after that istep), FAKE_WARPX_PARTIAL_CHK_AT (start a checkpoint at
-that istep, then SIGKILL itself mid-write).
+that istep, then SIGKILL itself mid-write), FAKE_WARPX_SIGNAL_AT ("<istep>:<SIG>",
+die from that signal after that istep, e.g. "35:SEGV").
 """
 
 from __future__ import annotations
@@ -129,6 +130,8 @@ def main(argv: list[str]) -> int:
 
     crash_at = int(os.environ.get("FAKE_WARPX_CRASH_AT", "-1"))
     partial_at = int(os.environ.get("FAKE_WARPX_PARTIAL_CHK_AT", "-1"))
+    sig_at, _, sig_name = os.environ.get("FAKE_WARPX_SIGNAL_AT", "-1:").partition(":")
+    sig_at = int(sig_at)
     sleep = float(os.environ.get("FAKE_WARPX_STEP_SLEEP", "0.01"))
 
     def write_checkpoint(n: int, *, partial: bool = False) -> None:
@@ -160,6 +163,9 @@ def main(argv: list[str]) -> int:
         if istep == crash_at:
             print("### ERROR   : fake crash", flush=True)
             return 3
+        if istep == sig_at:
+            signal.signal(_signum(sig_name), signal.SIG_DFL)
+            os.kill(os.getpid(), _signum(sig_name))
         if flags["break"]:
             break
     if chk:

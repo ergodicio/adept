@@ -10,6 +10,7 @@ uninterrupted run.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -538,3 +539,183 @@ def test_restarted_segments_get_their_own_seed(env):
         assert str(used["warpx.random_seed"]) == str(seg["random_seed"]), "WarpX must receive the segment seed"
     first_used = _deck.parse_deck_file(rd / "segments/001/warpx_used_inputs")
     assert first_used["warpx.random_seed"] == 5
+
+
+# ---------------------------------------------------------------------------
+# code-review findings on #398 (each test fails on the code before the fix)
+
+
+def test_one_element_list_override_resumes(env):
+    """[1] A one-element list override reads back as a scalar from inputs.base; resuming must not see that as
+    a changed deck."""
+    results = run_until_complete(manifest(env, overrides={"diagnostics.diags_names": ["diag1"]}, stop_after=0.01))
+    assert len(results) >= 2 and results[-1].status == "complete"
+
+
+def test_missing_checkpoints_never_restart_from_zero(env):
+    """[2] Earlier progress but no checkpoint left (deleted / purged): refuse, move nothing."""
+    first = R.run_resumable(manifest(env, stop_after=0.01))
+    assert first.status == "checkpointed"
+    rd = run_dir(env)
+    rows_before = table_steps(rd)
+    shutil.rmtree(rd / "restart")
+    with pytest.raises(RuntimeError, match="no usable checkpoint"):
+        R.run_resumable(manifest(env, stop_after=0.01))
+    assert table_steps(rd) == rows_before
+    assert not (rd / R.REWOUND_DIR).exists()
+
+
+def test_rewind_plotfiles_belong_to_the_longest_prefix(tmp_path):
+    """[3] diag12's step-5 plotfile is not diag1's step 2000005, and a checkpoint whose name extends a
+    plotfile prefix is never moved."""
+    deck = _deck.parse_deck(
+        "diagnostics.diags_names = d1 d12 pf ck\n"
+        "d1.format = plotfile\nd1.file_prefix = diags/diag1\n"
+        "d12.format = plotfile\nd12.file_prefix = diags/diag12\n"
+        "pf.format = plotfile\npf.file_prefix = diags/plt\n"
+        "ck.format = checkpoint\nck.file_prefix = diags/plt2\n"
+    )
+    names = ["diag1000010", "diag1000060", "diag12000005", "diag12000060", "plt000010", "plt000060", "plt2000100"]
+    for n in names:
+        (tmp_path / "diags" / n).mkdir(parents=True)
+    R.rewind_outputs(tmp_path, deck, 50, tmp_path / "rewound/segment-002")
+    left = sorted(p.name for p in (tmp_path / "diags").iterdir())
+    assert left == ["diag1000010", "diag12000005", "plt000010", "plt2000100"]
+    assert sorted(p.name for p in (tmp_path / "rewound/segment-002/diags").iterdir()) == [
+        "diag1000060",
+        "diag12000060",
+        "plt000060",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("rc", "stdout", "stderr", "expected"),
+    [
+        (0, "RUNNING", "", True),
+        (0, "", "", False),
+        (1, "", "slurm_load_jobs error: Invalid job id specified", False),
+        (1, "", "slurm_load_jobs error: Socket timed out on send/recv operation", None),
+    ],
+)
+def test_slurm_job_active_failure_is_unknown(tmp_path, monkeypatch, rc, stdout, stderr, expected):
+    """[4] A failing squeue is 'unknown', never 'inactive' (which would steal a live lock)."""
+    fake = tmp_path / "squeue"
+    fake.write_text(f"#!/bin/sh\necho '{stdout}'\necho '{stderr}' >&2\nexit {rc}\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    assert R._slurm_job_active("12345") is expected
+
+
+def test_stale_lock_takeover_does_not_steal_a_fresh_lock(tmp_path, monkeypatch):
+    """[5] Two processes judge the same stale lock: the one that comes second must not remove the first one's
+    fresh lock."""
+    lock = tmp_path / R.LOCK_FILE
+    lock.write_text(json.dumps({"job_id": None, "host": socket.gethostname(), "pid": 999999, "restart_count": 0}))
+    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    fresh = json.dumps({"job_id": None, "host": socket.gethostname(), "pid": holder.pid, "restart_count": 0})
+    real = R._lock_is_stale
+    calls = {"n": 0}
+
+    def judged_then_replaced(h, me):
+        calls["n"] += 1
+        if calls["n"] == 1:  # another process takes the stale lock over right after we read it
+            lock.write_text(fresh)
+            return True
+        return real(h, me)
+
+    monkeypatch.setattr(R, "_lock_is_stale", judged_then_replaced)
+    try:
+        with pytest.raises(RuntimeError, match="is locked by"):
+            R.acquire_lock(tmp_path)
+        assert lock.read_text() == fresh, "the other process's lock must be put back"
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+def test_crash_by_signal_is_a_failure_not_a_stop(env, monkeypatch):
+    """[6] SIGSEGV after a checkpoint is a crash: RuntimeError, not a checkpointed segment to requeue."""
+    deck = env["tmp"] / "deck-chk"
+    deck.write_text(
+        DECK.replace("diagnostics.diags_names = diag1", "diagnostics.diags_names = diag1 chk")
+        + "chk.diag_type = Full\nchk.format = checkpoint\nchk.intervals = 20\nchk.file_prefix = chkpts/chk\n"
+    )
+    monkeypatch.setenv("FAKE_WARPX_SIGNAL_AT", "35:SEGV")
+    with pytest.raises(RuntimeError, match="crash without a stop request"):
+        R.run_resumable(manifest(env, deck=deck))
+    seg = R.load_state(run_dir(env))["segments"][0]
+    assert seg["exit_code"] == -11 and seg["reason"] == "failed"
+    monkeypatch.delenv("FAKE_WARPX_SIGNAL_AT")
+    assert run_until_complete(manifest(env, deck=deck))[-1].status == "complete"  # still resumable from 20
+
+
+def test_stop_file_from_before_the_job_is_ignored(env, monkeypatch):
+    """[7] A stop file older than the job/segment start (fixed path, earlier job) does not stop it."""
+    stop = env["tmp"] / "STOP"
+    stop.touch()
+    old = time.time() - 3600
+    os.utime(stop, (old, old))
+    monkeypatch.setenv(R.STOP_FILE_ENV, str(stop))
+    results = run_until_complete(manifest(env))
+    assert len(results) == 1 and results[0].status == "complete"
+
+
+def test_rerunning_a_complete_run_leaves_it_finished(env):
+    """[8] 'already complete' and a changed deck are refused before the MLflow run is reopened."""
+    done = run_until_complete(manifest(env))[-1]
+    with pytest.raises(RuntimeError, match="already complete"):
+        R.run_resumable(manifest(env))
+    with pytest.raises(ValueError, match="deck differs"):
+        R.run_resumable(manifest(env, overrides={"amr.n_cell": 32}))
+    run = mlflow_run(done.mlflow_run_id)
+    assert run.info.status == "FINISHED" and run.data.tags["warpx.restart.state"] == "complete"
+
+
+@pytest.mark.parametrize(
+    ("restart", "expected"),
+    [({}, True), (True, True), ({"stop_after": 5}, True), (None, False), (False, False), ({"enabled": False}, False)],
+)
+def test_restart_enabled_matches_restart_config(restart, expected):
+    """[9] run.py's switch is the same test RestartConfig uses (an empty block turns restart mode on)."""
+    cfg = {"solver": "warpx", "warpx": {"deck": "x", "restart": restart}}
+    assert R.restart_enabled(cfg) is expected
+
+
+def test_quarantine_incomplete_twice(tmp_path):
+    """[10] A second half-written checkpoint of the same step gets its own .incomplete name."""
+    for _ in range(2):
+        d = tmp_path / "restart/chk000002000"
+        (d / "Level_0").mkdir(parents=True)
+        (d / "WarpXHeader").write_text("x")
+        R.quarantine_incomplete(d)
+    quarantined = sorted(p.name for p in (tmp_path / "restart").iterdir())
+    assert len(quarantined) == 2 and all(n.startswith("chk000002000.incomplete") for n in quarantined)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "diag1.file_prefix = /pscratch/elsewhere/diag1\n",
+        "diag1.file_prefix = ../shared/diag1\n",
+        "reduced_diags.path = /pscratch/elsewhere/reduced/\n",
+        "fieldenergy.path = ../reduced/\n",
+        "diagnostics.diags_names = diag1 chk\nchk.format = checkpoint\nchk.file_prefix = /abs/chk/chk\n",
+    ],
+)
+def test_prepare_deck_rejects_outputs_outside_the_run_dir(extra):
+    """[11] Rewind and rotation work inside the run directory; absolute or escaping paths are refused."""
+    with pytest.raises(ValueError, match="inside the run directory"):
+        R.prepare_deck(_deck.parse_deck(DECK + extra))
+
+
+def test_lock_released_when_ergoexo_fails_after_the_solve(env, monkeypatch):
+    """[12] A failure between the WarpX run and post-processing must not leave the run directory locked."""
+    from adept.warpx.base import BaseWarpX
+
+    def boom(self, run_output, td):
+        raise RuntimeError("post-processing never started")
+
+    monkeypatch.setattr(BaseWarpX, "post_process", boom)
+    with pytest.raises(RuntimeError, match="never started"):
+        R.run_resumable(manifest(env))
+    assert not (run_dir(env) / R.LOCK_FILE).exists()

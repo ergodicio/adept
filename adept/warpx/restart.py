@@ -42,6 +42,7 @@ to an uninterrupted one.
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import datetime as _dt
 import hashlib
@@ -56,7 +57,7 @@ import threading
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import deck as _deck
@@ -73,6 +74,12 @@ REWOUND_DIR = "rewound"
 DEFAULT_CHK_DIAG = "adept_chk"
 DEFAULT_CHK_PREFIX = "restart/chk"
 STOP_FILE_ENV = "ADEPT_WARPX_STOP_FILE"
+# Stop files older than the job (or segment) start by more than this are ignored (Lustre vs node clock skew).
+STOP_FILE_SKEW_S = 10.0
+# Exit statuses of a WarpX killed by Slurm (SIGTERM / SIGKILL, directly or via srun as 128 + signal).
+KILL_EXIT_CODES = frozenset(
+    {-int(signal.SIGTERM), -int(signal.SIGKILL), 128 + int(signal.SIGTERM), 128 + int(signal.SIGKILL)}
+)
 # Seconds between monitor checks (tests shorten it).
 POLL_ENV = "ADEPT_WARPX_RESTART_POLL"
 
@@ -281,6 +288,14 @@ def prepare_deck(base: _deck.Deck) -> PreparedDeck:
         errors.append(str(e))
 
     names = [str(n) for n in _as_list(deck.get("diagnostics.diags_names"))]
+    reduced = [str(n) for n in _as_list(deck.get("warpx.reduced_diags_names"))]
+    for key in [*(f"{n}.file_prefix" for n in names), "reduced_diags.path", *(f"{rd}.path" for rd in reduced)]:
+        v = deck.get(key)
+        if v is not None and _escapes_run_dir(v):
+            errors.append(
+                f"{key} = {v!r}: restart mode keeps every output inside the run directory (it rewinds and "
+                "rotates them there); use a relative path without '..'"
+            )
     fmt = {n: str(deck.get(f"{n}.format") or "plotfile").lower() for n in names}
     dtype = {n: str(deck.get(f"{n}.diag_type") or "Full") for n in names}
     chk = [n for n in names if fmt[n] == "checkpoint"]
@@ -356,6 +371,17 @@ def prepare_deck(base: _deck.Deck) -> PreparedDeck:
     return PreparedDeck(deck=deck, chk_diag=chk_name, chk_prefix=chk_prefix, injected_chk=injected, notes=tuple(notes))
 
 
+def _escapes_run_dir(path: Any) -> bool:
+    p = PurePosixPath(str(path).strip().strip("'\""))
+    return p.is_absolute() or ".." in p.parts
+
+
+def normalize_deck(deck: _deck.Deck) -> _deck.Deck:
+    """The deck as it reads back from its rendered text (a one-element list becomes a scalar, as parse does),
+    so a deck built from overrides compares equal to the stored ``inputs.base``."""
+    return _deck.parse_deck(_deck.render_deck(deck))
+
+
 def deck_end(deck: _deck.Deck) -> dict[str, float | int | None]:
     return {k: deck.get(k) for k in END_KEYS}
 
@@ -423,7 +449,10 @@ def _job_identity() -> dict:
     }
 
 
-def _pid_alive(pid: int) -> bool:
+def _pid_alive(pid: Any) -> bool:
+    """False only for a pid that is definitely gone; an invalid pid counts as alive (never judged stale)."""
+    if not isinstance(pid, int) or pid <= 0:
+        return True
     try:
         os.kill(int(pid), 0)
     except ProcessLookupError:
@@ -434,16 +463,20 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _slurm_job_active(job_id: str) -> bool | None:
-    """True/False from squeue; None when squeue is unavailable."""
+    """True/False from squeue; None when squeue is unavailable or fails.
+
+    Only a clear answer counts: squeue exiting 0 without the job, or "Invalid job id" (the job has left the
+    queue). Any other failure (controller timeout, socket error) is unknown, never "inactive".
+    """
     if shutil.which("squeue") is None:
         return None
     try:
-        out = subprocess.run(
-            ["squeue", "-h", "-j", str(job_id), "-o", "%T"], capture_output=True, text=True, timeout=60
-        ).stdout.strip()
+        r = subprocess.run(["squeue", "-h", "-j", str(job_id), "-o", "%T"], capture_output=True, text=True, timeout=60)
     except Exception:
         return None
-    return out in {"RUNNING", "COMPLETING", "CONFIGURING", "SUSPENDED", "RESIZING", "STAGE_OUT"}
+    if r.returncode != 0:
+        return False if "invalid job id" in (r.stderr or "").lower() else None
+    return r.stdout.strip() in {"RUNNING", "COMPLETING", "CONFIGURING", "SUSPENDED", "RESIZING", "STAGE_OUT"}
 
 
 def _lock_is_stale(holder: dict, me: dict) -> bool:
@@ -461,34 +494,64 @@ def _lock_is_stale(holder: dict, me: dict) -> bool:
     return same_host and not _pid_alive(holder.get("pid", -1))
 
 
+_HELD_LOCKS: set[Path] = set()
+
+
 def acquire_lock(run_dir: Path) -> dict:
-    """Exclusive per-run-directory lock (``O_EXCL`` file). Stale locks — the
-    holder's Slurm job is gone, an earlier incarnation of this requeued job,
-    or a dead process on this host — are replaced; a live holder raises."""
+    """Exclusive per-run-directory lock. Stale locks — the holder's Slurm job is
+    gone, an earlier incarnation of this requeued job, or a dead process on this
+    host — are taken over; a live holder (or one whose state is unknown) raises.
+
+    The lock file is written to a temporary name and hard-linked into place, so
+    it is never seen half-written. A stale lock is taken over by renaming it to
+    a unique name and checking that the renamed file is the one judged stale; if
+    another process replaced it in between, its lock is linked back.
+    """
     p = Path(run_dir) / LOCK_FILE
     me = _job_identity()
-    for _ in range(3):
+    tag = f"{me['host']}.{me['pid']}"
+    for _ in range(5):
+        tmp = p.with_name(f".{p.name}.{tag}.{time.time_ns()}.tmp")
+        tmp.write_text(json.dumps(me))
         try:
-            fd = os.open(p, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            os.link(tmp, p)
         except FileExistsError:
-            try:
-                holder = json.loads(p.read_text())
-            except Exception:
-                holder = {}
-            if _lock_is_stale(holder, me):
-                print(f"[restart] removing stale lock held by {holder}")
-                p.unlink(missing_ok=True)
-                continue
+            pass
+        else:
+            _HELD_LOCKS.add(Path(run_dir))
+            return me
+        finally:
+            tmp.unlink(missing_ok=True)
+        try:
+            raw = p.read_text()
+        except FileNotFoundError:
+            continue
+        try:
+            holder = json.loads(raw)
+        except ValueError:
+            holder = {}
+        if not _lock_is_stale(holder, me):
             raise RuntimeError(
-                f"Run directory {run_dir} is locked by {holder} (still running). If that is wrong, remove {p}."
-            ) from None
-        with os.fdopen(fd, "w") as fh:
-            json.dump(me, fh)
-        return me
+                f"Run directory {run_dir} is locked by {holder} (still running, or its state is unknown). "
+                f"If that is wrong, remove {p}."
+            )
+        aside = p.with_name(f"{p.name}.stale.{tag}.{time.time_ns()}")
+        try:
+            os.rename(p, aside)
+        except FileNotFoundError:
+            continue
+        if aside.read_text() != raw:  # another process took the lock over meanwhile: give it back
+            with contextlib.suppress(OSError):
+                os.link(aside, p)
+        else:
+            print(f"[restart] took over stale lock held by {holder}")
+        aside.unlink(missing_ok=True)
     raise RuntimeError(f"Could not acquire {p}")
 
 
 def release_lock(run_dir: Path) -> None:
+    """Remove the lock if this process holds it (safe to call more than once)."""
+    _HELD_LOCKS.discard(Path(run_dir))
     p = Path(run_dir) / LOCK_FILE
     try:
         holder = json.loads(p.read_text())
@@ -496,6 +559,12 @@ def release_lock(run_dir: Path) -> None:
         return
     if holder.get("pid") == os.getpid() and holder.get("host") == socket.gethostname():
         p.unlink(missing_ok=True)
+
+
+@atexit.register
+def _release_held_locks() -> None:
+    for run_dir in list(_HELD_LOCKS):
+        release_lock(run_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -590,6 +659,16 @@ def classify_checkpoints(
     return good, bad
 
 
+def quarantine_incomplete(path: Path) -> Path:
+    """Rename an untrusted checkpoint out of the way (``<name>.incomplete``, made unique if a checkpoint of
+    the same step was quarantined before) and return the new path."""
+    dst = path.with_name(path.name + ".incomplete")
+    if dst.exists():
+        dst = path.with_name(f"{path.name}.incomplete.{time.time_ns()}")
+    os.replace(path, dst)
+    return dst
+
+
 def prune_checkpoints(run_dir: Path, chk_prefix: str, trusted: list[Checkpoint]) -> list[str]:
     """Delete every trusted checkpoint but the newest, and AMReX ``*.old.*``
     renames of checkpoint directories. Returns the removed paths."""
@@ -609,6 +688,25 @@ def prune_checkpoints(run_dir: Path, chk_prefix: str, trusted: list[Checkpoint])
 
 # ---------------------------------------------------------------------------
 # rewinding outputs to a checkpoint step
+
+
+def _all_diag_prefixes(deck: _deck.Deck) -> list[str]:
+    """``file_prefix`` of every full-type diagnostic, checkpoints included."""
+    names = [str(x) for x in _as_list(deck.get("diagnostics.diags_names"))]
+    return [str(deck.get(f"{n}.file_prefix") or f"diags/{n}") for n in names]
+
+
+def _prefix_owner(entry: Path, prefixes: list[Path]) -> Path | None:
+    """The configured prefix an entry belongs to: its own directory (exact name) or ``<prefix><digits>``,
+    the longest match winning (``diag12000005`` is diag12's step 5, not diag1's step 2000005)."""
+    best = None
+    for pfx in prefixes:
+        if pfx.parent != entry.parent:
+            continue
+        rest = entry.name[len(pfx.name) :] if entry.name.startswith(pfx.name) else None
+        if rest is not None and (rest == "" or rest.isdigit()) and (best is None or len(pfx.name) > len(best.name)):
+            best = pfx
+    return best
 
 
 def _full_diags(deck: _deck.Deck) -> list[tuple[str, str, str]]:
@@ -682,6 +780,7 @@ def rewind_outputs(run_dir: Path, deck: _deck.Deck, step: int, dest_root: Path) 
     ``step = -1`` clears everything (a fresh start)."""
     run_dir = Path(run_dir)
     moved = rows = 0
+    prefixes = [run_dir / p for p in _all_diag_prefixes(deck)]
     for _name, fmt, prefix_s in _full_diags(deck):
         prefix = run_dir / prefix_s
         if prefix.is_dir():  # openPMD series directory
@@ -692,8 +791,9 @@ def rewind_outputs(run_dir: Path, deck: _deck.Deck, step: int, dest_root: Path) 
                     moved += 1
         if fmt == "plotfile" and prefix.parent.is_dir():
             for e in sorted(prefix.parent.iterdir()):
-                suffix = e.name[len(prefix.name) :]
-                if e.name.startswith(prefix.name) and suffix.isdigit() and int(suffix) > step:
+                if _prefix_owner(e, prefixes) != prefix or e.name == prefix.name:
+                    continue  # another diagnostic's (or a checkpoint's) entry, or this diag's own directory
+                if int(e.name[len(prefix.name) :]) > step:
                     _move_aside(e, run_dir, dest_root)
                     moved += 1
     for table, h5dir in _reduced_outputs(deck, run_dir):
@@ -739,6 +839,17 @@ def slurm_job_times() -> tuple[float | None, float | None]:
     return _parse_slurm_time(start), _parse_slurm_time(end)
 
 
+def stop_file_active(path: Path | None, since: float) -> bool:
+    """A stop file counts only if it was written at or after ``since`` (the job's start, else the segment's,
+    less a few seconds of clock skew): a file left by an earlier job or a fixed path never stops a new one."""
+    if path is None:
+        return False
+    try:
+        return path.stat().st_mtime >= since
+    except FileNotFoundError:
+        return False
+
+
 def checkpoint_times(job_start: float, first_after: float | None, every: float | None, until: float) -> list[float]:
     """Absolute times (epoch s) of the scheduled checkpoints within ``until``."""
     if first_after is None and every is None:
@@ -758,8 +869,10 @@ class SegmentMonitor:
     """Runs beside WarpX: sends the scheduled checkpoint signal, the stop
     signal on the stop file / job end, and prunes old checkpoints.
 
-    Signals are held until WarpX has installed its handlers (first ``STEP``
-    line, or "restart from checkpoint"): before that ``SIGUSR1/2`` would kill it.
+    Signals are held until WarpX has installed its handlers: before that
+    ``SIGUSR1/2`` would kill it. WarpX installs them in its constructor, before
+    ``InitData`` prints "restart from checkpoint" (restarts) and before the
+    first ``STEP`` line (fresh starts), so either line means ready.
     """
 
     run_dir: Path
@@ -768,6 +881,7 @@ class SegmentMonitor:
     stop_at: float | None
     stop_file: Path | None
     trusted_steps: set[int]
+    stop_since: float = 0.0
     poll: float = 2.0
     prune_every: float = 15.0
     min_gap_before_stop: float = 120.0
@@ -816,7 +930,7 @@ class SegmentMonitor:
             pass
 
     def _stop_requested(self, now: float) -> str | None:
-        if self.stop_file is not None and self.stop_file.exists():
+        if stop_file_active(self.stop_file, self.stop_since):
             return "stop_file"
         if self.stop_at is not None and now >= self.stop_at:
             return "walltime"
@@ -889,7 +1003,7 @@ class RestartContext:
                     f"{run_dir} belongs to experiment {state.get('experiment')!r}, not {ml.get('experiment')!r}"
                 )
             old_base = _deck.parse_deck_file(run_dir / BASE_DECK_FILE)
-            extending = compare_base_decks(old_base, base_deck)
+            extending = compare_base_decks(old_base, normalize_deck(base_deck))
             legs = state.get("legs") or [deck_end(old_base)]
             leg = len(legs) + (1 if extending else 0)
         return cls(cfg, rcfg, run_dir, base_deck, prepared, leg, extending, manifest)
@@ -968,11 +1082,20 @@ class RestartContext:
             trusted=trusted,
         )
         for c in bad:
-            dst = c.path.with_name(c.path.name + ".incomplete")
-            os.replace(c.path, dst)
+            dst = quarantine_incomplete(c.path)
             print(f"[restart] {c.path.name}: incomplete checkpoint, renamed to {dst.name} (not used)")
         state["trusted_checkpoints"] = sorted(c.step for c in good)
         source = good[-1] if good else None
+        # F2: a run that already made progress never silently starts over from step 0
+        reached = [s["end_step"] for s in state["segments"] if s.get("end_step") is not None] + sorted(trusted)
+        post_only = state.get("status") == "simulated" and not self.extending  # needs no checkpoint
+        if source is None and reached and not post_only:
+            save_state(run_dir, state)
+            raise RuntimeError(
+                f"{run_dir}: earlier segments reached step {max(reached)}, but no usable checkpoint is left under "
+                f"{self.prepared.chk_prefix}<step> (deleted or purged?). Nothing was moved. Restore the checkpoint, or "
+                "use a new run name / warpx.restart.run_dir to start the simulation over."
+            )
         prune_checkpoints(run_dir, self.prepared.chk_prefix, good)
 
         if source is not None:
@@ -997,9 +1120,12 @@ class RestartContext:
             stop_at = t if stop_at is None else min(stop_at, t)
         stop_file = rcfg.stop_file or os.environ.get(STOP_FILE_ENV)
         stop_path = Path(stop_file) if stop_file else None
-        if stop_path is not None and stop_path.exists():
+        stop_since = (job_start if job_start is not None else seg_start) - STOP_FILE_SKEW_S
+        if stop_file_active(stop_path, stop_since):
             save_state(run_dir, state)
             raise WarpxCheckpointed(run_dir, source.step if source else None, "stop requested before start")
+        if stop_path is not None and stop_path.exists():
+            print(f"[restart] ignoring stop file {stop_path}: written before this job started")
         if stop_at is not None and stop_at - seg_start < 60.0 * rcfg.min_start_minutes:
             save_state(run_dir, state)
             raise WarpxCheckpointed(run_dir, source.step if source else None, "not enough time left to start")
@@ -1045,6 +1171,7 @@ class RestartContext:
             schedule=schedule,
             stop_at=stop_at,
             stop_file=stop_path,
+            stop_since=stop_since,
             trusted_steps=set(state["trusted_checkpoints"]),
             poll=float(os.environ.get(POLL_ENV, 2.0)),
             prune_every=7.5 * float(os.environ.get(POLL_ENV, 2.0)),
@@ -1074,7 +1201,9 @@ class RestartContext:
         hdr = read_checkpoint_header(newest.path) if newest is not None else None
         progressed = newest is not None and (seg["restart_step"] is None or newest.step > seg["restart_step"])
         end_reached = hdr is not None and self._end_reached(hdr)
-        stop_seen = monitor.stop_reason is not None or rc < 0 or rc > 128
+        # A stop: our own signal, or Slurm's SIGTERM / SIGKILL (directly, or as 128+sig from srun). Any other
+        # signal death (SIGSEGV, SIGBUS, SIGFPE, ...) is a crash.
+        stop_seen = monitor.stop_reason is not None or rc in KILL_EXIT_CODES
         seg.update(
             {
                 "ended": _now_iso(),
@@ -1236,6 +1365,43 @@ class ResumeResult:
     detail: str = ""
 
 
+def restart_enabled(cfg: dict) -> bool:
+    """True for a WarpX manifest whose ``warpx.restart`` block turns restart mode on (``{}`` included)."""
+    return cfg.get("solver") == "warpx" and RestartConfig.from_warpx_cfg(cfg.get("warpx") or {}) is not None
+
+
+def base_deck_from_cfg(cfg: dict) -> _deck.Deck:
+    """The deck as configured: the deck file with ``warpx.overrides`` applied (what BaseWarpX builds)."""
+    warpx_cfg = cfg.get("warpx") or {}
+    deck = _deck.parse_deck_file(warpx_cfg["deck"])
+    _deck.merge_overrides(deck, warpx_cfg.get("overrides") or {})
+    return deck
+
+
+def preflight(cfg: dict) -> None:
+    """Checks that must fail before any MLflow run is reopened: the deck matches (or extends) the one the run
+    directory was started with, and a completed run is only re-run as an extension. Raising later, inside
+    ergoExo's MLflow context, would turn a FINISHED run into FAILED."""
+    rcfg = RestartConfig.from_warpx_cfg(cfg.get("warpx") or {})
+    if rcfg is None:
+        return
+    run_dir = resolve_run_dir(cfg, rcfg)
+    state = load_state(run_dir)
+    if state is None:
+        return
+    ml = cfg.get("mlflow") or {}
+    if state.get("experiment") != ml.get("experiment"):
+        raise ValueError(f"{run_dir} belongs to experiment {state.get('experiment')!r}, not {ml.get('experiment')!r}")
+    base = base_deck_from_cfg(cfg)
+    prepare_deck(base)
+    extending = compare_base_decks(_deck.parse_deck_file(run_dir / BASE_DECK_FILE), normalize_deck(base))
+    if state.get("status") == "complete" and not extending:
+        raise RuntimeError(
+            f"{run_dir} is already complete (MLflow run {state.get('mlflow_run_id')}). Raise max_step/stop_time "
+            "to extend it, or choose a new run name / warpx.restart.run_dir to start over."
+        )
+
+
 def stored_mlflow_run_id(cfg: dict) -> str | None:
     """The MLflow run id recorded in the run directory, if this manifest has
     restart mode on and a previous segment ran."""
@@ -1259,28 +1425,36 @@ def run_resumable(cfg: dict, adept_module=None, **exo_kwargs) -> ResumeResult:
     from adept import ergoExo
     from adept import patched_mlflow as mlflow
 
+    preflight(cfg)
+    rcfg = RestartConfig.from_warpx_cfg(cfg.get("warpx") or {})
+    run_dir = resolve_run_dir(cfg, rcfg) if rcfg is not None else None
     run_id = stored_mlflow_run_id(cfg)
     exo = ergoExo(mlflow_run_id=run_id, **exo_kwargs)
-    modules = exo.setup(cfg=cfg, adept_module=adept_module)
-    run_dir = getattr(getattr(exo.adept_module, "restart", None), "run_dir", None)
-    client = mlflow.tracking.MlflowClient()
     try:
-        exo(modules)
-    except WarpxCheckpointed as e:
+        modules = exo.setup(cfg=cfg, adept_module=adept_module)
+        client = mlflow.tracking.MlflowClient()
+        try:
+            exo(modules)
+        except WarpxCheckpointed as e:
+            with contextlib.suppress(Exception):
+                client.set_tag(exo.mlflow_run_id, "warpx.restart.state", "checkpointed")
+                client.set_terminated(exo.mlflow_run_id, "KILLED")
+            print(f"[restart] {e}")
+            return ResumeResult("checkpointed", exo.mlflow_run_id, EXIT_CHECKPOINTED, e.run_dir, e.reason)
+        if run_dir is not None:
+            state = load_state(run_dir)
+            if state is not None:
+                state["status"] = "complete"
+                state["completed"] = _now_iso()
+                save_state(run_dir, state)
         with contextlib.suppress(Exception):
-            client.set_tag(exo.mlflow_run_id, "warpx.restart.state", "checkpointed")
-            client.set_terminated(exo.mlflow_run_id, "KILLED")
-        print(f"[restart] {e}")
-        return ResumeResult("checkpointed", exo.mlflow_run_id, EXIT_CHECKPOINTED, e.run_dir, e.reason)
-    if run_dir is not None:
-        state = load_state(run_dir)
-        if state is not None:
-            state["status"] = "complete"
-            state["completed"] = _now_iso()
-            save_state(run_dir, state)
-    with contextlib.suppress(Exception):
-        client.set_tag(exo.mlflow_run_id, "warpx.restart.state", "complete")
-    return ResumeResult("complete", exo.mlflow_run_id, 0, run_dir)
+            client.set_tag(exo.mlflow_run_id, "warpx.restart.state", "complete")
+        return ResumeResult("complete", exo.mlflow_run_id, 0, run_dir)
+    finally:
+        # The segment holds the run-directory lock until post-processing ends; if ergoExo fails in between
+        # (e.g. MLflow unreachable), release it here rather than leave a lock other hosts cannot judge stale.
+        if run_dir is not None:
+            release_lock(run_dir)
 
 
 def iter_segments(run_dir: Path) -> Iterator[dict]:

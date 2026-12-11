@@ -124,7 +124,7 @@ warpx:
 | `checkpoint_every` | float | Minutes between scheduled checkpoints after the first. |
 | `stop_before_end` | float | Minutes before the Slurm job's end time at which WarpX checkpoints and stops (default 5). |
 | `stop_after` | float | Wall-clock budget in minutes for one segment, for runs outside Slurm (tests, workstations). |
-| `stop_file` | string | Stop-request file; default `$ADEPT_WARPX_STOP_FILE`. When it appears WarpX checkpoints and stops. |
+| `stop_file` | string | Stop-request file; default `$ADEPT_WARPX_STOP_FILE`. When it appears WarpX checkpoints and stops. A file written before the job started (outside Slurm: before the segment started) is ignored, so a fixed path or a file left by an earlier job never stops a new one. |
 | `max_segments` | int | Refuse to start segment `max_segments + 1` (default 50). |
 | `min_start_minutes` | float | Do not start WarpX with less time than this before the stop time (default 5). |
 
@@ -138,7 +138,9 @@ MLflow run. It then:
 1. Picks the restart checkpoint: the newest one whose payload is complete (every `Level_<n>/DM` file,
    which WarpX writes after all field and particle data) *and* that WarpX demonstrably finished
    (it exited 0 afterwards, started a newer checkpoint, or printed a later `STEP` line). Others are
-   renamed `*.incomplete` and never used.
+   renamed `*.incomplete` and never used. If earlier segments made progress but no usable checkpoint is
+   left (deleted by hand or purged from scratch), the segment refuses to start rather than silently
+   starting the simulation over.
 2. Rewinds the outputs to that step: reduced-table rows and openPMD / plotfile / histogram dumps
    labelled with a later step are moved to `rewound/segment-<k>/` — WarpX replays those steps.
    Diagnostic cadences in WarpX are absolute step numbers, so a restarted series is identical to an
@@ -147,7 +149,10 @@ MLflow run. It then:
    every segment) and appends to `stdout.log` / `stderr.log` under a per-segment header line.
 4. While WarpX runs, sends `SIGUSR2` (checkpoint and continue) on the schedule and `SIGUSR1`
    (checkpoint and stop) when the stop file appears or the Slurm end time minus `stop_before_end` is
-   reached. Signals wait until WarpX has installed its handlers (first `STEP` line). Only the newest
+   reached. Signals wait until WarpX has installed its handlers: its first `STEP` line, or on a
+   restart its "restart from checkpoint" message (WarpX installs the handlers in its constructor,
+   before printing either). WarpX killed by Slurm (SIGTERM / SIGKILL) counts as a stop; a crash
+   signal (SIGSEGV, SIGBUS, ...) counts as a failure, never as a resumable stop. Only the newest
    complete checkpoint is kept; older ones are deleted as soon as a newer one is complete. The
    final checkpoint of a finished run is kept (delete it by hand; it also allows extending the run).
 
@@ -165,11 +170,15 @@ Restart mode refuses decks it cannot run correctly: `dump_last_timestep = 1` set
 field diagnostic, group- or variable-based openPMD encoding, `BackTransformed` / `TimeAveraged`
 diagnostics and integrating FieldProbes (their state is not in WarpX checkpoints), step-cadence
 checkpoints together with BoundaryScraping (the scraping buffer is not checkpointed), expressions
-for `max_step` / `stop_time`, and `warpx.verbose = 0`.
+for `max_step` / `stop_time`, `warpx.verbose = 0`, and output paths (`<diag>.file_prefix`,
+`reduced_diags.path`, `<name>.path`) that are absolute or contain `..` — rewind and rotation work
+inside the run directory.
 
 **Changing the manifest between segments.** The deck must stay the same, except that `max_step` and
 `stop_time` may *increase*: re-running a completed simulation with a larger end extends it from its
-final checkpoint, in the same run directory and MLflow run. In restart mode these two parameters are
+final checkpoint, in the same run directory and MLflow run. Re-running a completed simulation without
+an extension, or with a changed deck, is refused before its MLflow run is reopened, so the finished run
+stays FINISHED. In restart mode these two parameters are
 logged as `deck.max_step_<n>` / `deck.stop_time_<n>` (and `derived.num_steps_<n>`,
 `units.derived.sim_duration_<n>`), one index per extension. The operational keys `deck`, `binary`,
 `mpi_ranks`, `mpi_launcher`, `extra_mpi_args`, `run_root` and `restart` are not logged as MLflow
