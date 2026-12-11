@@ -10,11 +10,14 @@ from adept._base_ import Stepper
 from adept._lpse2d_cpp.core.vector_field import SplitStep
 from adept._lpse2d_cpp.helpers import (
     _Q,
+    continue_step_sequence,
     get_density_profile,
     get_derived_quantities,
     get_save_quantities,
     get_solver_quantities,
     post_process,
+    ps_string,
+    solver_dt0,
     write_units,
 )
 from adept._lpse2d_cpp.modules import driver
@@ -64,12 +67,15 @@ class BaseLPSE2D(ADEPTModule):
             "save_t0": t0,
             "save_t1": self.cfg["grid"]["tmax"],
             "save_nt": self.cfg["grid"]["tmax"],
+            # whole steps of grid.dt over [t0, tmax], also for a restart (see solver_dt0)
+            "dt0": solver_dt0(t0, self.cfg["grid"]["tmax"], self.cfg["grid"]["dt"]),
         }
 
         subs = {
             k: SubSaveAt(ts=subsave["t"]["ax"], fn=subsave["func"])
             for k, subsave in self.cfg["save"].items()
-            if isinstance(subsave, dict) and "func" in subsave
+            # a group with no save time left (a restart past its last scheduled save) is not saved
+            if isinstance(subsave, dict) and "func" in subsave and np.size(subsave["t"]["ax"]) > 0
         }
         if self.cfg["save"].get("checkpoint"):
             # the full state at the final time (save.checkpoint: true | path), written by
@@ -132,8 +138,18 @@ class BaseLPSE2D(ADEPTModule):
             self.state = {k: np.asarray(loaded[k], dtype=np.float64) for k in self.state}
             for sub in self.cfg["save"].values():
                 if isinstance(sub, dict) and isinstance(sub.get("t"), dict) and "tmin" in sub["t"]:
-                    if _Q(sub["t"]["tmin"]).to("ps").value < self.restart_t0:
-                        sub["t"]["tmin"] = f"{self.restart_t0:.9g}ps"
+                    t_cfg = sub["t"]
+                    tmin = _Q(t_cfg["tmin"]).to("ps").value
+                    if tmin < self.restart_t0:
+                        # continue the unbroken run's save steps (every max(round(dt_save / dt), 1) from tmin)
+                        if "dt" in t_cfg:
+                            tmin = continue_step_sequence(tmin, _Q(t_cfg["dt"]).to("ps").value, dt, self.restart_t0)
+                            if "tmax" in t_cfg and tmin > _Q(t_cfg["tmax"]).to("ps").value + 1.0e-9 * dt:
+                                # the next scheduled save is past this segment's end: it saves none
+                                t_cfg["restart_exhausted"] = True
+                        else:
+                            tmin = self.restart_t0
+                        t_cfg["tmin"] = ps_string(tmin)
             # the default series samples the grid's time axis: keep only the resumed interval
             t_axis = np.asarray(self.cfg["grid"]["t"])
             kept = t_axis[t_axis >= self.restart_t0 - 1.0e-12]
@@ -165,7 +181,7 @@ class BaseLPSE2D(ADEPTModule):
             t0=self.time_quantities["t0"],
             t1=self.time_quantities["t1"],
             max_steps=self.cfg["grid"]["max_steps"] + 2048,
-            dt0=self.cfg["grid"]["dt"],
+            dt0=self.time_quantities["dt0"],
             y0=state,
             args=args,
             saveat=SaveAt(**self.diffeqsolve_quants["saveat"]),
