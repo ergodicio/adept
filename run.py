@@ -51,6 +51,14 @@ if args.run_id is None and args.cfg:
 from adept import ergoExo
 
 if __name__ == "__main__":
+    if args.run_id is None and cfg.get("solver") == "warpx":
+        # Restartable WarpX run: one segment per invocation, same MLflow run
+        # throughout; exit 75 means "stopped at a checkpoint, run me again".
+        from adept.warpx.restart import restart_enabled, run_resumable
+
+        if restart_enabled(cfg):
+            raise SystemExit(run_resumable(cfg).exit_code)
+
     exo = ergoExo()
 
     if args.run_id is None:

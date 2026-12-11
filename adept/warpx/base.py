@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from typing import Any
 
@@ -9,7 +10,13 @@ from adept._base_ import ADEPTModule
 from adept.normalization import UREG, skin_depth_normalization
 from adept.warpx import deck as _deck
 from adept.warpx import post as _post
+from adept.warpx import restart as _restart
 from adept.warpx import runner as _runner
+
+# Manifest keys that only say *how* a segment runs. In restart mode they are
+# kept out of MLflow params (recorded per segment in segments/<k>/config.yaml)
+# so they may differ between segments, e.g. a rebuilt binary.
+_OPERATIONAL_KEYS = ("deck", "binary", "mpi_ranks", "mpi_launcher", "extra_mpi_args", "run_root", "restart")
 
 
 class BaseWarpX(ADEPTModule):
@@ -19,10 +26,18 @@ class BaseWarpX(ADEPTModule):
     manifest layered on top supplies MLflow metadata, the binary path, MPI
     rank count, the physical reference density that fixes the normalization,
     and optional in-place deck overrides.
+
+    With a ``warpx.restart`` block the run is checkpointed and resumable
+    across jobs (:mod:`adept.warpx.restart`).
     """
+
+    # WarpX runs as a subprocess: nothing to trace, and launching it inside
+    # filter_jit tracing would hide it from signal and lock handling.
+    jit_compile = False
 
     def __init__(self, cfg: dict) -> None:
         super().__init__(cfg)
+        manifest = copy.deepcopy(cfg)
         warpx_cfg = cfg.get("warpx", {})
         deck_path = warpx_cfg.get("deck")
         if not deck_path:
@@ -33,11 +48,28 @@ class BaseWarpX(ADEPTModule):
         if overrides:
             _deck.merge_overrides(self._deck, overrides)
 
+        self._runtime = warpx_cfg
+        self.restart: _restart.RestartContext | None = None
+        rcfg = _restart.RestartConfig.from_warpx_cfg(warpx_cfg)
+        if rcfg is not None:
+            self.restart = _restart.RestartContext.build(cfg, rcfg, self._deck, manifest)
+            for note in self.restart.prepared.notes:
+                print(f"[restart] {note}")
+            self._runtime = {k: warpx_cfg.pop(k) for k in list(warpx_cfg) if k in _OPERATIONAL_KEYS}
+            self._runtime.update(warpx_cfg)
+
         # Surface the parsed (post-override) deck inside cfg so adept's
         # log_params picks every parameter up as a flat MLflow param. The raw
         # overrides dict is popped above; the applied values now live verbatim
-        # under cfg["deck"].
-        cfg["deck"] = _deck.deck_to_flat_dict(self._deck)
+        # under cfg["deck"]. In restart mode max_step / stop_time are logged
+        # as max_step_<leg> / stop_time_<leg> (one index per run extension) so
+        # extending a run adds params instead of changing logged ones.
+        flat = _deck.deck_to_flat_dict(self._deck)
+        if self.restart is not None:
+            for key in _restart.END_KEYS:
+                if key in flat:
+                    flat[self.restart.indexed(key)] = flat.pop(key)
+        cfg["deck"] = flat
 
     def write_units(self) -> dict:
         """Derive normalized reference scales from SI inputs.
@@ -90,7 +122,8 @@ class BaseWarpX(ADEPTModule):
 
         stop_time = self._deck.get("stop_time")
         if stop_time is not None:
-            quants["sim_duration"] = (float(stop_time) * UREG.s).to("ps")
+            key = self.restart.indexed("sim_duration") if self.restart is not None else "sim_duration"
+            quants[key] = (float(stop_time) * UREG.s).to("ps")
 
         # Laser drive in physical / ICF units, from the first laser's SI
         # wavelength and peak field. a0 = e E / (m_e c w_laser).
@@ -142,6 +175,10 @@ class BaseWarpX(ADEPTModule):
                     derived["num_steps_est"] = int(float(stop_time) / derived["dt_est"])
         if max_step is not None:
             derived["num_steps"] = int(max_step)
+        if self.restart is not None:
+            for key in ("num_steps", "num_steps_est"):
+                if key in derived:
+                    derived[self.restart.indexed(key)] = derived.pop(key)
 
         # Grid resolution in skin depths when the normalization is fixed.
         x0 = ((self.cfg.get("units") or {}).get("derived") or {}).get("x0")
@@ -166,23 +203,44 @@ class BaseWarpX(ADEPTModule):
         return {}
 
     def __call__(self, trainable_modules: dict, args: dict) -> dict:
-        warpx_cfg = self.cfg.get("warpx", {})
+        warpx_cfg = self._runtime
         binary = _runner.discover_binary(
             warpx_cfg.get("binary"),
             dim=self._infer_dim(),
         )
-        result = _runner.run_warpx(
-            _deck.render_deck(self._deck),
-            binary=binary,
-            mpi_ranks=int(warpx_cfg.get("mpi_ranks", 1)),
-            run_root=warpx_cfg.get("run_root", "./checkpoints"),
-            launcher=warpx_cfg.get("mpi_launcher", "srun"),
-            extra_mpi_args=warpx_cfg.get("extra_mpi_args"),
-        )
-        return {"solver result": result}
+        launch_kwargs = {
+            "binary": binary,
+            "mpi_ranks": int(warpx_cfg.get("mpi_ranks", 1)),
+            "run_root": warpx_cfg.get("run_root", "./checkpoints"),
+            "launcher": warpx_cfg.get("mpi_launcher", "srun"),
+            "extra_mpi_args": warpx_cfg.get("extra_mpi_args"),
+        }
+        if self.restart is None:
+            result = _runner.run_warpx(_deck.render_deck(self._deck), **launch_kwargs)
+            return {"solver result": result}
+
+        deck_text = _deck.render_deck(self.restart.prepared.deck)
+
+        def launch(extra_args, monitor, banner):
+            return _runner.run_warpx(
+                deck_text,
+                run_dir=self.restart.run_dir,
+                extra_args=extra_args,
+                append_logs=True,
+                log_banner=banner,
+                monitor=monitor,
+                raise_on_failure=False,
+                **launch_kwargs,
+            )
+
+        return {"solver result": self.restart.run_segment(launch)}
 
     def post_process(self, run_output: dict, td: str) -> dict:
-        return _post.collect(run_output, self.cfg, td)
+        try:
+            return _post.collect(run_output, self.cfg, td)
+        finally:
+            if self.restart is not None:
+                self.restart.mark_postprocessed()
 
     def vg(self, trainable_modules: dict, args: dict):
         raise NotImplementedError("WarpX is not differentiable inside adept")

@@ -39,6 +39,7 @@ warpx:
 | `extra_mpi_args` | list[string] | Extra arguments passed to the launcher, e.g. `["--gpus-per-task=1"]` |
 | `run_root` | string | Parent directory for per-run working dirs (default `./checkpoints`) |
 | `overrides` | mapping | Flat deck patches applied before rendering. See [below](#overrides-patching-the-deck). |
+| `restart` | mapping | Checkpoint/restart across jobs (interactive and preempt queues). See [Checkpoint and restart](#checkpoint-and-restart). Absent = one uninterrupted run, as before. |
 
 > **Note on `run_root`:** as with the OSIRIS wrapper, the default sits inside `checkpoints/`
 > deliberately — sync scripts exclude it, so in-flight and finished WarpX outputs survive a sync.
@@ -98,6 +99,159 @@ warpx:
 
 The post-override deck is what runs, is logged key-by-key to MLflow (under `deck.*`), and is
 archived as the `inputs` artifact; WarpX's own `warpx_used_inputs` is archived too for provenance.
+
+## Checkpoint and restart
+
+With a `warpx.restart` block a simulation can span several jobs: interactive allocations (4 h),
+regular jobs that hit their time limit, and preempt jobs. Each invocation of the same manifest runs
+one *segment*: it restarts WarpX from the newest complete checkpoint and either finishes the
+simulation (post-processing follows, as without restarts) or stops at a fresh checkpoint and exits
+with status **75** ("resubmit me").
+
+```yaml
+warpx:
+  deck: decks/srs-1d
+  restart:
+    checkpoint_every: 20          # minutes; periodic checkpoints (null = none)
+    checkpoint_first_after: 115   # minutes after the job started (null = checkpoint_every)
+    stop_before_end: 5            # checkpoint and stop this long before the Slurm job ends
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `run_dir` | string | Stable run directory. Default `<run_root>/<experiment>/<run name>`. Every segment uses it. |
+| `checkpoint_first_after` | float | Minutes after the job's start (Slurm start time) of the first scheduled checkpoint. |
+| `checkpoint_every` | float | Minutes between scheduled checkpoints after the first. |
+| `stop_before_end` | float | Minutes before the Slurm job's end time at which WarpX checkpoints and stops (default 5). |
+| `stop_after` | float | Wall-clock budget in minutes for one segment, for runs outside Slurm (tests, workstations). |
+| `stop_file` | string | Stop-request file; default `$ADEPT_WARPX_STOP_FILE`. When it appears WarpX checkpoints and stops. A file written before the job started (outside Slurm: before the segment started) is ignored, so a fixed path or a file left by an earlier job never stops a new one. |
+| `max_segments` | int | Refuse to start segment `max_segments + 1` (default 50). |
+| `min_start_minutes` | float | Do not start WarpX with less time than this before the stop time (default 5). |
+
+If neither schedule field is given, jobs in a QOS whose name contains `preempt` checkpoint at 115 min
+(just before the 2 h guaranteed window ends) and every 20 min after that; every other job checkpoints
+hourly (60 min after the job started, then every 60 min). Each key left out keeps its default; with only
+`checkpoint_every` given, the first checkpoint comes `checkpoint_every` after the start, and
+`checkpoint_every: null` turns periodic checkpoints off. Times are counted from the job's start, so a
+segment that starts late in a job takes the next scheduled time (several times that fell due while WarpX
+was starting give one checkpoint). These are in addition to the checkpoint written whenever a segment
+stops (stop file, preemption signal, or the stop before the job's end).
+
+**How a segment runs.** The segment takes a lock on the run directory and resumes the simulation's
+MLflow run. The lock is a directory of numbered files: each segment creates the next number, the highest
+number is the holder, and a `<n>.released` marker frees it. A holder that never released (its Slurm job
+is gone, an earlier incarnation of a requeued job, or a dead process on the same host) is superseded by
+creating the next number; nothing is ever deleted, so two segments can never hold the lock at once. If
+a holder is reported as live but is really gone, `touch .adept_restart.lock/<n>.released`.
+`run_resumable` takes the lock before it reopens the simulation's MLflow run, so a second driver started
+by mistake fails without marking the running simulation FAILED. The segment then:
+
+1. Picks the restart checkpoint: the newest one whose payload is complete (every `Level_<n>/DM` file,
+   which WarpX writes after all field and particle data) *and* that WarpX demonstrably finished
+   (it exited 0 afterwards, started a newer checkpoint, or printed a later `STEP` line). Others are
+   renamed `*.incomplete` and never used. If earlier segments made progress but no usable checkpoint is
+   left (deleted by hand or purged from scratch), the segment refuses to start rather than silently
+   starting the simulation over.
+2. Rewinds the outputs to that step: reduced-table rows and openPMD / plotfile / histogram dumps
+   labelled with a later step are moved to `rewound/segment-<k>/` — WarpX replays those steps. This
+   includes BoundaryScraping's per-boundary series (`<prefix>/particles_at_<edge>/`), so scraped
+   particles from discarded steps are not counted twice.
+   Diagnostic cadences in WarpX are absolute step numbers, so a restarted series is identical to an
+   uninterrupted one.
+3. Runs WarpX with `amr.restart=<checkpoint>` on the command line (the `inputs` file is the same for
+   every segment) and appends to `stdout.log` / `stderr.log` under a per-segment header line.
+4. While WarpX runs, sends `SIGUSR2` (checkpoint and continue) on the schedule and `SIGUSR1`
+   (checkpoint and stop) when the stop file appears or the Slurm end time minus `stop_before_end` is
+   reached. The end time comes from `squeue` (retried twice if it fails), else from Slurm's
+   `SLURM_JOB_END_TIME` (a `SLURM_JOB_END_TIME` already in the past is a stale value and is ignored, with
+   `SLURM_JOB_START_TIME`; a `squeue` end in the past means the job is ending, and the segment exits
+   "not enough time left to start"). If no end is available inside a Slurm job, the segment cannot stop
+   before the time limit: it prints a warning, records `job_end_unknown` in `segments/<k>/job.json`,
+   and checkpoints every 20 min from its own start (or more often, if the manifest asks), whatever the
+   QOS default or the manifest says. Signals wait until WarpX has installed its handlers: its first `STEP` line, or on a
+   restart its "restart from checkpoint" message (WarpX installs the handlers in its constructor,
+   before printing either). WarpX killed by Slurm (SIGTERM / SIGKILL) counts as a stop; a crash
+   signal (SIGSEGV, SIGBUS, ...) counts as a failure, never as a resumable stop. Only the newest
+   complete checkpoint is kept; older ones are deleted as soon as a newer one is complete. The
+   final checkpoint of a finished run is kept (delete it by hand; it also allows extending the run).
+
+**Deck adjustments.** The segment runs a copy of the deck with:
+
+- a checkpoint diagnostic `adept_chk` (`restart/chk<step>`, written only on signals), unless the
+  deck already has one checkpoint diagnostic, which is then used;
+- `warpx.break_signals = TERM USR1` and `warpx.checkpoint_signals = USR2` (merged with the deck's);
+- `dump_last_timestep = 0` on field diagnostics, so a stop adds no off-cadence dump. To recover a
+  final-step dump, restart from the final checkpoint with `warpx.write_diagnostics_on_restart = 1`;
+- a per-segment random seed (see *Random numbers* below), passed on the command line next to
+  `amr.restart` — the `inputs` file and the logged deck params do not change.
+
+Restart mode refuses decks it cannot run correctly: `dump_last_timestep = 1` set explicitly on a
+field diagnostic, group- or variable-based openPMD encoding, `BackTransformed` / `TimeAveraged`
+diagnostics and integrating FieldProbes (their state is not in WarpX checkpoints), step-cadence
+checkpoints together with BoundaryScraping (the scraping buffer is not checkpointed), expressions
+for `max_step` / `stop_time`, `warpx.verbose = 0`, and output paths (`<diag>.file_prefix`,
+`reduced_diags.path`, `<name>.path`) that are absolute or contain `..` — rewind and rotation work
+inside the run directory. It also refuses ambiguous diagnostic names: two diagnostics with the same
+`file_prefix`, or a plotfile or checkpoint prefix that, followed by digits, is another diagnostic's
+prefix in the same folder (`diags/diag` and `diags/diag1`: `diag1000060` would belong to either).
+
+**Changing the manifest between segments.** The deck must stay the same, except that `max_step` and
+`stop_time` may *increase*: re-running a completed simulation with a larger end extends it from its
+final checkpoint, in the same run directory and MLflow run. Re-running a completed simulation without
+an extension, or with a changed deck, is refused before its MLflow run is reopened, so the finished run
+stays FINISHED. In restart mode these two parameters are
+logged as `deck.max_step_<n>` / `deck.stop_time_<n>` (and `derived.num_steps_<n>`,
+`units.derived.sim_duration_<n>`), one index per extension. The operational keys `deck`, `binary`,
+`mpi_ranks`, `mpi_launcher`, `extra_mpi_args`, `run_root` and `restart` are not logged as MLflow
+params in restart mode and may change between segments.
+
+**MLflow.** One MLflow run per simulation. Drive segments with `adept.warpx.restart.run_resumable`
+(`run.py` does this for WarpX manifests with a `restart` block): it resumes the run id stored in the
+run directory, marks a checkpointed segment KILLED with tag `warpx.restart.state=checkpointed`, and
+returns exit code 75; the finished run ends FINISHED with `warpx.restart.state=complete`. A segment
+refuses to run under any other MLflow run (for example a driver that calls `ergoExo()` directly).
+Each segment uploads `segments/<k>/{inputs, config.yaml, warpx_used_inputs, job.json}` (`job.json`:
+Slurm job, restart checkpoint, end step, why it stopped); metrics `restart_segments`,
+`restart_segment_end_step` and `restart_segment_wall_time_s` (per segment), and `wall_time_s` /
+`final_step` over the whole run.
+
+**Run directory.**
+
+```
+<run_dir>/inputs, inputs.base       deck WarpX runs / deck as configured
+<run_dir>/adept_restart.json        segments, status, MLflow run id
+<run_dir>/.adept_restart.lock/      run-directory lock (numbered files, see above)
+<run_dir>/restart/chk<step>/        checkpoints (newest complete only)
+<run_dir>/rewound/segment-<k>/      outputs replaced by a restart
+<run_dir>/segments/<k>/             per-segment record (also in MLflow)
+```
+
+**Preemption.** Perlmutter sends the preemption SIGTERM (60–120 s before SIGKILL) only to processes
+started by `srun`. The batch script therefore starts a small *sentinel* step that waits for SIGTERM and
+creates the stop file; the segment then checkpoints and stops (WarpX writes a 26 GB 2D checkpoint in
+about 3 s on 16 GPUs). Submit with `#SBATCH --requeue` (Slurm requeues a preempted job), and requeue
+explicitly with `scontrol requeue $SLURM_JOB_ID` when the driver exits 75 after a timeout stop, which
+`--requeue` does not cover. The sentinel is a few lines of shell:
+
+```bash
+export ADEPT_WARPX_STOP_FILE=$PWD/stop-$SLURM_JOB_ID-${SLURM_RESTART_COUNT:-0}
+srun --overlap --ntasks=1 --nodes=1 --cpus-per-task=1 --gres=none \
+     bash -c 'trap "touch $ADEPT_WARPX_STOP_FILE; exit 0" TERM; while true; do sleep 1; done' &
+```
+
+**Random numbers.** WarpX checkpoints do not store random-number state, and a restarted WarpX
+reseeds from `warpx.random_seed`. Left alone, every segment would replay the same random sequence
+(collisions, ionization, …) on different particle states. A segment that restarts from a checkpoint
+therefore runs with `warpx.random_seed = base + 1000003 * (k - 1)` for segment `k`, where `base` is
+the deck's integer seed (`default` or absent counts as 1, which is what WarpX does). A fresh start
+(the first segment, or a restart before any checkpoint exists) keeps the deck's seed, so an
+uninterrupted run is unchanged. With `warpx.random_seed = random` nothing is overridden: WarpX draws
+a new seed at every start. Each segment's seed is recorded in `segments/<k>/job.json`. A seed that
+would exceed WarpX's limit (2147483647) is an error.
+
+**Limitations.** Because of the reseeding above, a restarted run with collisions or other stochastic
+physics is statistically, not bitwise, equivalent to an uninterrupted one. Post-processing is not
+checkpointed: on a preemptible QOS a post-processing step that is cut off starts again from scratch.
 
 ## Units
 

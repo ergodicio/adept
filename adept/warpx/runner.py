@@ -69,9 +69,25 @@ SINGLE_RANK_ARGS = ["amrex.use_gpu_aware_mpi=0"]
 _AMREX_ERR_TOKENS = ("### error", "amrex::abort", "amrex error", "assertion", "sigsegv", "sigfpe", "backtrace")
 
 
-def _stream_to_file_and_buffer(stream, file_path: Path, tail: list[str], tail_max: int = 200) -> None:
-    """Tee a subprocess stream to disk and a bounded in-memory tail."""
-    with file_path.open("w") as fh:
+def _stream_to_file_and_buffer(
+    stream,
+    file_path: Path,
+    tail: list[str],
+    tail_max: int = 200,
+    *,
+    mode: str = "w",
+    banner: str | None = None,
+    on_line=None,
+) -> None:
+    """Tee a subprocess stream to disk and a bounded in-memory tail.
+
+    ``mode="a"`` appends (restart segments share one log); ``banner`` is
+    written first; ``on_line`` sees every decoded line (restart monitor).
+    """
+    with file_path.open(mode) as fh:
+        if banner:
+            fh.write(banner.rstrip("\n") + "\n")
+            fh.flush()
         for raw in iter(stream.readline, b""):
             line = raw.decode("utf-8", errors="replace")
             fh.write(line)
@@ -79,6 +95,12 @@ def _stream_to_file_and_buffer(stream, file_path: Path, tail: list[str], tail_ma
             tail.append(line)
             if len(tail) > tail_max:
                 del tail[: len(tail) - tail_max]
+            if on_line is not None:
+                try:
+                    on_line(line)
+                except Exception as e:  # a monitor bug must not stall the tee
+                    print(f"[warpx] stdout line hook failed: {e}")
+                    on_line = None
 
 
 def _make_run_dir(run_root: Path) -> Path:
@@ -213,6 +235,12 @@ def run_warpx(
     env: dict[str, str] | None = None,
     launcher: str = "srun",
     extra_mpi_args: list[str] | None = None,
+    run_dir: str | Path | None = None,
+    extra_args: list[str] | None = None,
+    append_logs: bool = False,
+    log_banner: str | None = None,
+    monitor: Any = None,
+    raise_on_failure: bool = True,
 ) -> dict[str, Any]:
     """Run WarpX and return run metadata.
 
@@ -224,12 +252,23 @@ def run_warpx(
     output behind (see :func:`_run_produced_output` — startup artifacts do
     not count); a crash *with* diagnostic output on disk is logged and
     salvaged so the caller still consolidates and plots what was written.
+
+    Restart segments (:mod:`adept.warpx.restart`) pass an existing
+    ``run_dir``, ``extra_args`` appended after the inputs file (ParmParse
+    command-line overrides such as ``amr.restart=...``), ``append_logs``
+    with a ``log_banner``, a ``monitor`` (``start(proc)``,
+    ``on_stdout_line(line)``, ``stop()``) and ``raise_on_failure=False``:
+    the caller classifies the exit itself and nothing is salvaged here.
     """
     binary = Path(binary).expanduser().resolve()
     if not binary.exists():
         raise FileNotFoundError(f"WarpX binary not found: {binary}")
 
-    run_dir = _make_run_dir(Path(run_root).expanduser().resolve())
+    if run_dir is None:
+        run_dir = _make_run_dir(Path(run_root).expanduser().resolve())
+    else:
+        run_dir = Path(run_dir).expanduser().resolve()
+        run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / INPUTS_FILENAME).write_text(deck_text)
 
     if mpi_ranks > 1:
@@ -240,6 +279,8 @@ def run_warpx(
     else:
         cmd = [str(binary)]
     cmd.append(INPUTS_FILENAME)
+    if extra_args:
+        cmd.extend(str(a) for a in extra_args)
 
     merged_env = os.environ.copy()
     if env:
@@ -262,25 +303,38 @@ def run_warpx(
         stderr=subprocess.PIPE,
         bufsize=0,
     )
+    log_mode = "a" if append_logs else "w"
     t_out = threading.Thread(
         target=_stream_to_file_and_buffer,
         args=(proc.stdout, stdout_path, stdout_tail),
+        kwargs={
+            "mode": log_mode,
+            "banner": log_banner,
+            "on_line": getattr(monitor, "on_stdout_line", None),
+        },
         daemon=True,
     )
     t_err = threading.Thread(
         target=_stream_to_file_and_buffer,
         args=(proc.stderr, stderr_path, stderr_tail),
+        kwargs={"mode": log_mode, "banner": log_banner},
         daemon=True,
     )
     t_out.start()
     t_err.start()
-    rc = proc.wait()
+    if monitor is not None:
+        monitor.start(proc)
+    try:
+        rc = proc.wait()
+    finally:
+        if monitor is not None:
+            monitor.stop()
     t_out.join()
     t_err.join()
     wall_time = time.time() - t0
 
     crashed = rc != 0
-    if crashed:
+    if crashed and raise_on_failure:
         # Pull the AMReX abort/assert lines to the front of the message so the
         # cause is visible without opening the logs; fall back to the raw tail.
         err_lines = [ln for ln in (stdout_tail + stderr_tail) if any(tok in ln.lower() for tok in _AMREX_ERR_TOKENS)]

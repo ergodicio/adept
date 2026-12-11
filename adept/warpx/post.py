@@ -66,15 +66,29 @@ def collect(run_output: dict, cfg: dict, td: str) -> dict[str, Any]:
         "exit_code": float(solver["exit_code"]),
         "final_step": float(_final_step(run_dir / "stdout.log")),
     }
+    exact_plan = (cfg.get("derived") or {}).get("num_steps") is not None
+    planned = _planned_steps(cfg)
+
+    # Restart mode (adept.warpx.restart): the run spans several segments, so
+    # wall time is their sum, the final step comes from the final checkpoint
+    # header (the appended stdout.log repeats steps after a rewind), and the
+    # plan is max_step, else stop_time / dt from that header.
+    restart = solver.get("restart")
+    if restart:
+        metrics["wall_time_s"] = float(restart["wall_time_total"])
+        metrics["restart_segments"] = float(restart["segments"])
+        if restart.get("final_step") is not None:
+            metrics["final_step"] = float(restart["final_step"])
+        planned = restart.get("planned_steps") or planned
+        exact_plan = "max_step" in (_io._deck_for_run(run_dir) or {})
 
     # Exit-0 early-termination tripwire: compare completed steps to the plan.
-    planned = _planned_steps(cfg)
     if planned:
         frac = max(metrics["final_step"], 0.0) / planned
         metrics["completed_steps_frac"] = frac
         # stop_time-terminated runs land near (not at) the estimate; only a
         # clearly short run is suspicious.
-        if frac < 0.9 and (cfg.get("derived") or {}).get("num_steps") is not None:
+        if frac < 0.9 and exact_plan:
             print(
                 f"[post] WARNING: run completed step {metrics['final_step']:.0f} of {planned} "
                 "(exit-0 early termination? check break_signals / warnings in stdout.log)"
