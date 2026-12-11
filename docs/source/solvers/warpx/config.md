@@ -129,16 +129,22 @@ warpx:
 | `min_start_minutes` | float | Do not start WarpX with less time than this before the stop time (default 5). |
 
 If neither schedule field is given, jobs in a QOS whose name contains `preempt` checkpoint at 115 min
-(just before the 2 h guaranteed window ends) and every 20 min after that; other jobs checkpoint only
-when they stop.
+(just before the 2 h guaranteed window ends) and every 20 min after that; every other job checkpoints
+hourly (60 min after the job started, then every 60 min). Each key left out keeps its default; with only
+`checkpoint_every` given, the first checkpoint comes `checkpoint_every` after the start, and
+`checkpoint_every: null` turns periodic checkpoints off. Times are counted from the job's start, so a
+segment that starts late in a job takes the next scheduled time (several times that fell due while WarpX
+was starting give one checkpoint). These are in addition to the checkpoint written whenever a segment
+stops (stop file, preemption signal, or the stop before the job's end).
 
 **How a segment runs.** The segment takes a lock on the run directory and resumes the simulation's
 MLflow run. The lock is a directory of numbered files: each segment creates the next number, the highest
 number is the holder, and a `<n>.released` marker frees it. A holder that never released (its Slurm job
 is gone, an earlier incarnation of a requeued job, or a dead process on the same host) is superseded by
 creating the next number; nothing is ever deleted, so two segments can never hold the lock at once. If
-a holder is reported as live but is really gone, `touch .adept_restart.lock/<n>.released`. The segment
-then:
+a holder is reported as live but is really gone, `touch .adept_restart.lock/<n>.released`.
+`run_resumable` takes the lock before it reopens the simulation's MLflow run, so a second driver started
+by mistake fails without marking the running simulation FAILED. The segment then:
 
 1. Picks the restart checkpoint: the newest one whose payload is complete (every `Level_<n>/DM` file,
    which WarpX writes after all field and particle data) *and* that WarpX demonstrably finished
@@ -154,7 +160,13 @@ then:
    every segment) and appends to `stdout.log` / `stderr.log` under a per-segment header line.
 4. While WarpX runs, sends `SIGUSR2` (checkpoint and continue) on the schedule and `SIGUSR1`
    (checkpoint and stop) when the stop file appears or the Slurm end time minus `stop_before_end` is
-   reached. Signals wait until WarpX has installed its handlers: its first `STEP` line, or on a
+   reached. The end time comes from `squeue` (retried twice if it fails), else from Slurm's
+   `SLURM_JOB_END_TIME` (a `SLURM_JOB_END_TIME` already in the past is a stale value and is ignored, with
+   `SLURM_JOB_START_TIME`; a `squeue` end in the past means the job is ending, and the segment exits
+   "not enough time left to start"). If no end is available inside a Slurm job, the segment cannot stop
+   before the time limit: it prints a warning, records `job_end_unknown` in `segments/<k>/job.json`,
+   and checkpoints every 20 min from its own start (or more often, if the manifest asks), whatever the
+   QOS default or the manifest says. Signals wait until WarpX has installed its handlers: its first `STEP` line, or on a
    restart its "restart from checkpoint" message (WarpX installs the handlers in its constructor,
    before printing either). WarpX killed by Slurm (SIGTERM / SIGKILL) counts as a stop; a crash
    signal (SIGSEGV, SIGBUS, ...) counts as a failure, never as a resumable stop. Only the newest
@@ -177,7 +189,9 @@ diagnostics and integrating FieldProbes (their state is not in WarpX checkpoints
 checkpoints together with BoundaryScraping (the scraping buffer is not checkpointed), expressions
 for `max_step` / `stop_time`, `warpx.verbose = 0`, and output paths (`<diag>.file_prefix`,
 `reduced_diags.path`, `<name>.path`) that are absolute or contain `..` — rewind and rotation work
-inside the run directory.
+inside the run directory. It also refuses ambiguous diagnostic names: two diagnostics with the same
+`file_prefix`, or a plotfile or checkpoint prefix that, followed by digits, is another diagnostic's
+prefix in the same folder (`diags/diag` and `diags/diag1`: `diag1000060` would belong to either).
 
 **Changing the manifest between segments.** The deck must stay the same, except that `max_step` and
 `stop_time` may *increase*: re-running a completed simulation with a larger end extends it from its

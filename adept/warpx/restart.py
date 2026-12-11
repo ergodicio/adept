@@ -123,6 +123,9 @@ def segment_seed(deck_seed: Any, k: int) -> int | None:
 # guaranteed window ends, then every 20 min (USER 2026-12-09).
 PREEMPT_FIRST_AFTER_MIN = 115.0
 PREEMPT_EVERY_MIN = 20.0
+# Every other job checkpoints hourly by default (USER 2026-12-11), counted from the job's start.
+DEFAULT_FIRST_AFTER_MIN = 60.0
+DEFAULT_EVERY_MIN = 60.0
 
 _RESTART_KEYS = {
     "enabled",
@@ -176,8 +179,9 @@ class RestartConfig:
     stop_file: str | None = None
     max_segments: int = 50
     min_start_minutes: float = 5.0
-    # Whether the checkpoint schedule was set explicitly (else QOS defaults).
-    schedule_explicit: bool = False
+    # Which schedule keys the manifest gave (a key left out takes the QOS default; null turns it off).
+    first_after_set: bool = False
+    every_set: bool = False
 
     @classmethod
     def from_warpx_cfg(cls, warpx_cfg: dict) -> RestartConfig | None:
@@ -203,7 +207,6 @@ class RestartConfig:
                 raise ValueError(f"warpx.restart.{key} must be > 0 minutes (or null), got {v}")
             return v
 
-        explicit = "checkpoint_first_after" in block or "checkpoint_every" in block
         return cls(
             run_dir=block.get("run_dir"),
             checkpoint_first_after=_opt_float("checkpoint_first_after"),
@@ -213,16 +216,24 @@ class RestartConfig:
             stop_file=block.get("stop_file"),
             max_segments=int(block.get("max_segments", 50)),
             min_start_minutes=float(block.get("min_start_minutes", 5.0)),
-            schedule_explicit=explicit,
+            first_after_set="checkpoint_first_after" in block,
+            every_set="checkpoint_every" in block,
         )
 
     def schedule_minutes(self, qos: str | None) -> tuple[float | None, float | None]:
-        """``(first_after, every)`` for this job: explicit values, else preempt defaults."""
-        if self.schedule_explicit:
-            return self.checkpoint_first_after, self.checkpoint_every
-        if qos and "preempt" in qos.lower():
-            return PREEMPT_FIRST_AFTER_MIN, PREEMPT_EVERY_MIN
-        return None, None
+        """``(first_after, every)`` for this job. Defaults: 115 / 20 min in a preempt QOS, else hourly. A key the
+        manifest gives replaces its default (``checkpoint_every: null`` turns periodic checkpoints off); with
+        only ``checkpoint_every`` given, the first checkpoint comes ``checkpoint_every`` after the start."""
+        preempt = bool(qos and "preempt" in qos.lower())
+        default_first, default_every = (
+            (PREEMPT_FIRST_AFTER_MIN, PREEMPT_EVERY_MIN) if preempt else (DEFAULT_FIRST_AFTER_MIN, DEFAULT_EVERY_MIN)
+        )
+        every = self.checkpoint_every if self.every_set else default_every
+        if self.first_after_set:
+            first = self.checkpoint_first_after
+        else:
+            first = self.checkpoint_every if self.every_set else default_first
+        return first, every
 
 
 def resolve_run_dir(cfg: dict, rcfg: RestartConfig) -> Path:
@@ -365,10 +376,42 @@ def prepare_deck(base: _deck.Deck) -> PreparedDeck:
         errors.append(f"signals {both} are in both warpx.break_signals and warpx.checkpoint_signals")
     deck["warpx.break_signals"] = brk if len(brk) > 1 else brk[0]
     deck["warpx.checkpoint_signals"] = ckp if len(ckp) > 1 else ckp[0]
+    errors.extend(_ambiguous_prefix_errors(deck))
 
     if errors:
         raise ValueError("WarpX deck is not restart-safe:\n  - " + "\n  - ".join(errors))
     return PreparedDeck(deck=deck, chk_diag=chk_name, chk_prefix=chk_prefix, injected_chk=injected, notes=tuple(notes))
+
+
+def _ambiguous_prefix_errors(deck: _deck.Deck) -> list[str]:
+    """Plotfile and checkpoint outputs are named ``<prefix><step digits>`` side by side. If two diagnostics
+    share a prefix, or another diagnostic's prefix is a plotfile/checkpoint prefix plus digits (``diag`` and
+    ``diag1``), a name such as ``diag1000060`` belongs to either, and a rewind could keep or move the wrong
+    output. (An openPMD prefix is its own directory, so ``diag1`` openPMD beside ``diag12`` plotfiles is fine.)"""
+    names = [str(n) for n in _as_list(deck.get("diagnostics.diags_names"))]
+    fmt = {n: str(deck.get(f"{n}.format") or "plotfile").lower() for n in names}
+    pfx = {n: PurePosixPath(str(deck.get(f"{n}.file_prefix") or f"diags/{n}").strip().strip("'\"")) for n in names}
+    errors = []
+    for i, a in enumerate(names):
+        for b in names[i + 1 :]:
+            pa, pb = pfx[a], pfx[b]
+            if pa.parent != pb.parent:
+                continue
+            if pa.name == pb.name:
+                errors.append(f"{a} and {b} share the file prefix {str(pa)!r}")
+                continue
+            short, long_ = (a, b) if len(pa.name) < len(pb.name) else (b, a)
+            ps, pl = pfx[short], pfx[long_]
+            if (
+                fmt[short] in ("plotfile", "checkpoint")
+                and pl.name.startswith(ps.name)
+                and pl.name[len(ps.name) :].isdigit()
+            ):
+                errors.append(
+                    f"{short}.file_prefix {str(ps)!r} ({fmt[short]}) plus digits is {long_}'s prefix {str(pl)!r}: "
+                    f"an output named like {ps.name}{pl.name[len(ps.name) :]}000100 could belong to either; rename one"
+                )
+    return errors
 
 
 def _escapes_run_dir(path: Any) -> bool:
@@ -462,17 +505,37 @@ def _pid_alive(pid: Any) -> bool:
     return True
 
 
+# Seconds to wait between squeue attempts after a failure other than "Invalid job id" (slow controller).
+SQUEUE_RETRY_DELAYS = (5.0, 15.0)
+
+
+def _squeue(args: list[str]) -> subprocess.CompletedProcess | None:
+    """Run ``squeue <args>``, retrying after a failure other than "Invalid job id". Returns the last result,
+    or None when squeue is not installed or every attempt raised (e.g. timed out)."""
+    if shutil.which("squeue") is None:
+        return None
+    result = None
+    for delay in (0.0, *SQUEUE_RETRY_DELAYS):
+        if delay:
+            time.sleep(delay)
+        try:
+            result = subprocess.run(["squeue", *args], capture_output=True, text=True, timeout=60)
+        except Exception:
+            result = None
+            continue
+        if result.returncode == 0 or "invalid job id" in (result.stderr or "").lower():
+            return result
+    return result
+
+
 def _slurm_job_active(job_id: str) -> bool | None:
     """True/False from squeue; None when squeue is unavailable or fails.
 
     Only a clear answer counts: squeue exiting 0 without the job, or "Invalid job id" (the job has left the
     queue). Any other failure (controller timeout, socket error) is unknown, never "inactive".
     """
-    if shutil.which("squeue") is None:
-        return None
-    try:
-        r = subprocess.run(["squeue", "-h", "-j", str(job_id), "-o", "%T"], capture_output=True, text=True, timeout=60)
-    except Exception:
+    r = _squeue(["-h", "-j", str(job_id), "-o", "%T"])
+    if r is None:
         return None
     if r.returncode != 0:
         return False if "invalid job id" in (r.stderr or "").lower() else None
@@ -565,31 +628,49 @@ def numbered_lock_release(lock_dir: Path, n: int) -> None:
         marker.write_text(json.dumps({"released": _now_iso(), "pid": os.getpid()}))
 
 
-_HELD_LOCKS: dict[Path, int] = {}
+_HELD_LOCKS: dict[Path, tuple[int, int]] = {}  # run dir -> (lock number, owning thread id)
 
 
-def acquire_lock(run_dir: Path) -> dict:
+def _lock_key(run_dir: Path) -> Path:
+    return Path(run_dir).resolve()
+
+
+def acquire_lock(run_dir: Path) -> bool:
     """Exclusive per-run-directory lock (``<run_dir>/.adept_restart.lock/``, see above). A stale holder — its
     Slurm job is gone, an earlier incarnation of this requeued job, or a dead process on this host — is
-    superseded; a live holder, or one whose state is unknown, raises."""
+    superseded; a live holder, or one whose state is unknown, raises.
+
+    Returns True when this call took the lock, False when this process already holds it (``run_resumable``
+    takes it before ergoExo starts; the segment then finds it held). Only the caller that got True releases.
+    """
+    held = _HELD_LOCKS.get(_lock_key(run_dir))
+    if held is not None:
+        if held[1] == threading.get_ident():
+            return False
+        raise RuntimeError(f"Run directory {run_dir} is locked by another thread of this process")
     lock_dir = Path(run_dir) / LOCK_DIR
     me = _job_identity()
     n, holder = numbered_lock_acquire(lock_dir, me, lambda h: _lock_is_stale(h, me))
     if n is None:
-        head = _lock_head(lock_dir)
-        raise RuntimeError(
-            f"Run directory {run_dir} is locked by {holder} (still running, or its state is unknown). If that "
-            f"holder is really gone, mark it released: touch {lock_dir / f'{head}.released'}"
-        )
-    _HELD_LOCKS[Path(run_dir)] = n
-    return me
+        raise RuntimeError(_locked_message(run_dir, holder))
+    _HELD_LOCKS[_lock_key(run_dir)] = (n, threading.get_ident())
+    return True
+
+
+def _locked_message(run_dir: Path, holder: dict | None) -> str:
+    lock_dir = Path(run_dir) / LOCK_DIR
+    head = _lock_head(lock_dir)
+    return (
+        f"Run directory {run_dir} is locked by {holder} (still running, or its state is unknown). If that "
+        f"holder is really gone, mark it released: touch {lock_dir / f'{head}.released'}"
+    )
 
 
 def release_lock(run_dir: Path) -> None:
     """Release the lock if this process holds it (safe to call more than once)."""
-    n = _HELD_LOCKS.pop(Path(run_dir), None)
-    if n is not None:
-        numbered_lock_release(Path(run_dir) / LOCK_DIR, n)
+    held = _HELD_LOCKS.pop(_lock_key(run_dir), None)
+    if held is not None:
+        numbered_lock_release(Path(run_dir) / LOCK_DIR, held[0])
 
 
 @atexit.register
@@ -853,21 +934,49 @@ def _parse_slurm_time(s: str) -> float | None:
         return None
 
 
-def slurm_job_times() -> tuple[float | None, float | None]:
-    """``(start, end)`` epoch seconds of the current Slurm job, else ``(None, None)``."""
-    job = os.environ.get("SLURM_JOB_ID")
-    if not job or shutil.which("squeue") is None:
-        return None, None
+def _env_epoch(name: str) -> float | None:
     try:
-        out = subprocess.run(
-            ["squeue", "-h", "-j", job, "-o", "%S|%e"], capture_output=True, text=True, timeout=60
-        ).stdout.strip()
-    except Exception:
-        return None, None
-    if "|" not in out:
-        return None, None
-    start, end = out.split("|", 1)
-    return _parse_slurm_time(start), _parse_slurm_time(end)
+        v = float(os.environ.get(name, ""))
+    except ValueError:
+        return None
+    return v if v > 0 else None
+
+
+def _slurm_job_fields() -> tuple[float | None, float | None, str | None, str | None]:
+    """``(start, end, start_source, end_source)``; each source is "squeue", "env" or None. See slurm_job_times."""
+    job = os.environ.get("SLURM_JOB_ID")
+    if not job:
+        return None, None, None, None
+    start = end = None
+    r = _squeue(["-h", "-j", job, "-o", "%S|%e"])
+    if r is not None and r.returncode == 0 and "|" in r.stdout:
+        s, e = r.stdout.strip().split("|", 1)
+        start, end = _parse_slurm_time(s), _parse_slurm_time(e)
+    start_src = "squeue" if start is not None else None
+    end_src = "squeue" if end is not None else None
+    if start is None and (v := _env_epoch("SLURM_JOB_START_TIME")) is not None:
+        start, start_src = v, "env"
+    if end is None and (v := _env_epoch("SLURM_JOB_END_TIME")) is not None:
+        end, end_src = v, "env"
+    return start, end, start_src, end_src
+
+
+def _times_source(start_src: str | None, end_src: str | None) -> str:
+    srcs = {x for x in (start_src, end_src) if x}
+    return "+".join(x for x in ("squeue", "env") if x in srcs) or "none"
+
+
+def slurm_job_times() -> tuple[float | None, float | None, str]:
+    """``(start, end, source)`` of the current Slurm job, in epoch seconds.
+
+    squeue is preferred (it follows later time-limit changes); a field squeue does not give (it failed after
+    its retries, or printed a time this parser cannot read, e.g. under ``SLURM_TIME_FORMAT=relative``) comes
+    from Slurm's ``SLURM_JOB_START_TIME`` / ``SLURM_JOB_END_TIME`` (set when the job starts). ``source`` is
+    ``"squeue"``, ``"env"``, ``"squeue+env"`` (fields from both), or ``"none"`` outside Slurm or when neither
+    gives anything.
+    """
+    start, end, start_src, end_src = _slurm_job_fields()
+    return start, end, _times_source(start_src, end_src)
 
 
 def stop_file_active(path: Path | None, since: float) -> bool:
@@ -991,10 +1100,13 @@ class SegmentMonitor:
                     self.stop_reason = reason
                     self._send(STOP_SIGNAL, reason)
             if self.stop_reason is None and self._ready.is_set():
+                due = False
                 while self._next < len(self.schedule) and self.schedule[self._next] <= now:
                     self._next += 1
-                    if self.stop_at is None or self.stop_at - now > self.min_gap_before_stop:
-                        self._send(CHECKPOINT_SIGNAL, "schedule")
+                    due = True
+                # One checkpoint for any number of overdue times (e.g. several fell due while WarpX started up).
+                if due and (self.stop_at is None or self.stop_at - now > self.min_gap_before_stop):
+                    self._send(CHECKPOINT_SIGNAL, "schedule")
             if now - last_prune >= self.prune_every:
                 last_prune = now
                 self._prune()
@@ -1054,11 +1166,12 @@ class RestartContext:
 
         run_dir = self.run_dir
         run_dir.mkdir(parents=True, exist_ok=True)
-        acquire_lock(run_dir)
+        self._owns_lock = acquire_lock(run_dir)
         try:
             return self._run_segment_locked(launch, mlflow)
         except BaseException:
-            release_lock(run_dir)
+            if self._owns_lock:
+                release_lock(run_dir)
             raise
 
     def _run_segment_locked(self, launch, mlflow) -> dict:
@@ -1141,8 +1254,20 @@ class RestartContext:
             return self._result(state, None, None)
 
         # -- guards before spending the allocation ---------------------------
-        job_start, job_end = slurm_job_times()
+        job_start, job_end, start_src, end_src = _slurm_job_fields()
         seg_start = time.time()
+        if end_src == "env" and job_end <= seg_start:
+            # A running job cannot have ended: a stale environment value (the start time with it, if it came
+            # from the environment too). A squeue end in the past is real (the job is in its kill grace
+            # period) and leads to "not enough time left to start" below.
+            print(f"[restart] WARNING: ignoring SLURM_JOB_END_TIME {job_end:.0f}: it is in the past", flush=True)
+            job_end, end_src = None, None
+            if start_src == "env":
+                job_start, start_src = None, None
+        times_source = _times_source(start_src, end_src)
+        # Inside a Slurm job with no known end, no stop before the time limit is possible: checkpoints every
+        # PREEMPT_EVERY_MIN from the segment's start are then the only protection (see below).
+        end_unknown = bool(os.environ.get("SLURM_JOB_ID")) and job_end is None
         stop_at = None
         if job_end is not None:
             stop_at = job_end - 60.0 * rcfg.stop_before_end
@@ -1170,13 +1295,27 @@ class RestartContext:
         if rew["moved"] or rew["rows_removed"]:
             print(f"[restart] rewound outputs to step {restart_step}: {rew}")
         first_after, every = rcfg.schedule_minutes(os.environ.get("SLURM_JOB_QOS"))
-        schedule = checkpoint_times(job_start or seg_start, first_after, every, stop_at or float("inf"))
+        anchor = job_start or seg_start
+        if end_unknown:
+            # Counted from the segment's start (a job shorter than the usual first checkpoint is covered too),
+            # at most PREEMPT_EVERY_MIN apart, whatever the manifest or QOS asked for.
+            every = PREEMPT_EVERY_MIN if every is None else min(every, PREEMPT_EVERY_MIN)
+            first_after, anchor = every, seg_start
+            print(
+                "[restart] WARNING: this job's end time could not be read (squeue or SLURM_JOB_END_TIME), so WarpX "
+                f"cannot be stopped before the time limit; writing a checkpoint every {every:g} min from now instead",
+                flush=True,
+            )
+        # Job-relative times already past are dropped: a segment starting late in a job takes the next one.
+        schedule = [t for t in checkpoint_times(anchor, first_after, every, stop_at or float("inf")) if t > seg_start]
         log = run_dir / "stdout.log"
         seg = {
             "index": k,
             "leg": len(state["legs"]),
             **{f"slurm_{kk}": vv for kk, vv in _job_identity().items()},
             "qos": os.environ.get("SLURM_JOB_QOS"),
+            "job_times_source": times_source,
+            "job_end_unknown": end_unknown,
             "started": _now_iso(),
             "restart_from": str(source.path.relative_to(run_dir)) if source else None,
             "restart_step": source.step if source else None,
@@ -1380,7 +1519,8 @@ class RestartContext:
         return out
 
     def mark_postprocessed(self) -> None:
-        release_lock(self.run_dir)
+        if getattr(self, "_owns_lock", False):  # else run_resumable holds it and releases it when done
+            release_lock(self.run_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -1412,7 +1552,8 @@ def base_deck_from_cfg(cfg: dict) -> _deck.Deck:
 def preflight(cfg: dict) -> None:
     """Checks that must fail before any MLflow run is reopened: the deck matches (or extends) the one the run
     directory was started with, and a completed run is only re-run as an extension. Raising later, inside
-    ergoExo's MLflow context, would turn a FINISHED run into FAILED."""
+    ergoExo's MLflow context, would turn a FINISHED run into FAILED. (``run_resumable`` takes the run-directory
+    lock before calling this, so a live holder is refused before MLflow too.)"""
     rcfg = RestartConfig.from_warpx_cfg(cfg.get("warpx") or {})
     if rcfg is None:
         return
@@ -1456,12 +1597,18 @@ def run_resumable(cfg: dict, adept_module=None, **exo_kwargs) -> ResumeResult:
     from adept import ergoExo
     from adept import patched_mlflow as mlflow
 
-    preflight(cfg)
     rcfg = RestartConfig.from_warpx_cfg(cfg.get("warpx") or {})
     run_dir = resolve_run_dir(cfg, rcfg) if rcfg is not None else None
-    run_id = stored_mlflow_run_id(cfg)
-    exo = ergoExo(mlflow_run_id=run_id, **exo_kwargs)
+    if run_dir is not None:
+        # Take the run-directory lock before any MLflow call: a second driver on a simulation that is still
+        # running fails here, without reopening (and then failing) that simulation's MLflow run. The segment
+        # inside ergoExo finds the lock already held by this process; the finally below releases it.
+        run_dir.mkdir(parents=True, exist_ok=True)
+        acquire_lock(run_dir)
     try:
+        preflight(cfg)
+        run_id = stored_mlflow_run_id(cfg)
+        exo = ergoExo(mlflow_run_id=run_id, **exo_kwargs)
         modules = exo.setup(cfg=cfg, adept_module=adept_module)
         client = mlflow.tracking.MlflowClient()
         try:
@@ -1482,8 +1629,8 @@ def run_resumable(cfg: dict, adept_module=None, **exo_kwargs) -> ResumeResult:
             client.set_tag(exo.mlflow_run_id, "warpx.restart.state", "complete")
         return ResumeResult("complete", exo.mlflow_run_id, 0, run_dir)
     finally:
-        # The segment holds the run-directory lock until post-processing ends; if ergoExo fails in between
-        # (e.g. MLflow unreachable), release it here rather than leave a lock other hosts cannot judge stale.
+        # Released here on every path, including a failure inside ergoExo between the solve and
+        # post-processing (e.g. MLflow unreachable), rather than left for other hosts to judge stale.
         if run_dir is not None:
             release_lock(run_dir)
 

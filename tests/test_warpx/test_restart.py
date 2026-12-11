@@ -9,6 +9,7 @@ uninterrupted run.
 
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import os
 import shutil
@@ -604,6 +605,7 @@ def test_slurm_job_active_failure_is_unknown(tmp_path, monkeypatch, rc, stdout, 
     fake.write_text(f"#!/bin/sh\necho '{stdout}'\necho '{stderr}' >&2\nexit {rc}\n")
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(R, "SQUEUE_RETRY_DELAYS", (0.0, 0.0))
     assert R._slurm_job_active("12345") is expected
 
 
@@ -787,3 +789,357 @@ def test_lock_released_when_ergoexo_fails_after_the_solve(env, monkeypatch):
     with pytest.raises(RuntimeError, match="never started"):
         R.run_resumable(manifest(env))
     assert R.lock_holder(run_dir(env) / R.LOCK_DIR) is None
+
+
+# ---------------------------------------------------------------------------
+# follow-up sweep after verifying #398's review fixes
+
+
+def _fake_squeue(tmp_path, monkeypatch, *, rc, stdout="", stderr=""):
+    """An squeue on PATH that answers once per call and counts its calls in ``squeue.calls``."""
+    calls = tmp_path / "squeue.calls"
+    fake = tmp_path / "squeue"
+    fake.write_text(f"#!/bin/sh\necho x >> '{calls}'\necho '{stdout}'\necho '{stderr}' >&2\nexit {rc}\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(R, "SQUEUE_RETRY_DELAYS", (0.0, 0.0))
+    return calls
+
+
+@pytest.mark.parametrize(
+    ("rc", "stdout", "env", "expected", "n_calls"),
+    [
+        (0, "2026-12-10T10:00:00|2026-12-10T14:00:00", {}, "squeue", 1),
+        (1, "", {"SLURM_JOB_START_TIME": "1765000000", "SLURM_JOB_END_TIME": "1765014400"}, "env", 3),
+        (1, "", {}, "none", 3),
+    ],
+)
+def test_slurm_job_times_retries_then_falls_back_to_env(tmp_path, monkeypatch, rc, stdout, env, expected, n_calls):
+    """[sweep, finding 4's class] A failing squeue is retried, then Slurm's SLURM_JOB_*_TIME is used."""
+    calls = _fake_squeue(tmp_path, monkeypatch, rc=rc, stdout=stdout, stderr="Socket timed out on send/recv")
+    monkeypatch.setenv("SLURM_JOB_ID", "4242")
+    for k in ("SLURM_JOB_START_TIME", "SLURM_JOB_END_TIME"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    start, end, source = R.slurm_job_times()
+    assert source == expected
+    assert len(calls.read_text().splitlines()) == n_calls
+    if expected == "env":
+        assert (start, end) == (1765000000.0, 1765014400.0)
+    elif expected == "none":
+        assert (start, end) == (None, None)
+    else:
+        assert end - start == 4 * 3600
+
+
+def _slurm_env(monkeypatch, *, qos=None, start=None, end=None):
+    monkeypatch.setenv("SLURM_JOB_ID", "4242")
+    for k, v in (("SLURM_JOB_QOS", qos), ("SLURM_JOB_START_TIME", start), ("SLURM_JOB_END_TIME", end)):
+        if v is None:
+            monkeypatch.delenv(k, raising=False)
+        else:
+            monkeypatch.setenv(k, str(v))
+
+
+def _schedule(seg):
+    return [_dt.datetime.fromisoformat(x).timestamp() for x in seg["checkpoint_schedule"]]
+
+
+@pytest.mark.parametrize("qos", [None, "debug_preempt"])
+def test_unknown_job_end_checkpoints_every_20_min_from_segment_start(env, monkeypatch, capsys, qos):
+    """[sweep, finding 4's class] Inside Slurm with no readable end time (squeue down, no SLURM_JOB_END_TIME),
+    the segment warns and checkpoints every 20 min from its own start, whatever the QOS default (a 30-min
+    debug_preempt job would otherwise get its first checkpoint only at 115 min) or the manifest (here off)."""
+    _fake_squeue(env["tmp"], monkeypatch, rc=1, stderr="Socket timed out on send/recv")
+    _slurm_env(monkeypatch, qos=qos)
+    t0 = time.time()
+    assert run_until_complete(manifest(env, checkpoint_every=None))[-1].status == "complete"
+    t1 = time.time()
+    seg = R.load_state(run_dir(env))["segments"][0]
+    assert seg["checkpoint_schedule"], "no stop and no checkpoint: a time-limit kill would lose the segment"
+    assert seg["job_end_unknown"] is True and seg["job_times_source"] == "none"
+    sched = _schedule(seg)
+    assert t0 - 1 <= sched[0] - 60 * R.PREEMPT_EVERY_MIN <= t1
+    assert round(sched[1] - sched[0]) == 60 * R.PREEMPT_EVERY_MIN
+    assert "end time could not be read" in capsys.readouterr().out
+
+
+def test_known_job_end_hourly_default_from_job_start(env, monkeypatch, capsys):
+    """Default schedule outside a preempt QOS: hourly from the job's start; no warning when the end is known
+    (here from SLURM_JOB_END_TIME, squeue being down)."""
+    _fake_squeue(env["tmp"], monkeypatch, rc=1, stderr="Socket timed out on send/recv")
+    job_start = int(time.time()) - 60
+    _slurm_env(monkeypatch, qos="interactive", start=job_start, end=job_start + 4 * 3600)
+    run_until_complete(manifest(env))
+    seg = R.load_state(run_dir(env))["segments"][0]
+    assert seg["job_end_unknown"] is False and seg["job_times_source"] == "env"
+    assert seg["stop_at"] is not None
+    # 1 h, 2 h, 3 h after the job start; the 4 h mark is past the stop at end - 5 min
+    assert [round(t - job_start) for t in _schedule(seg)] == [3600, 7200, 10800]
+    assert "end time could not be read" not in capsys.readouterr().out
+
+
+def test_preempt_qos_keeps_115_then_20_min(env, monkeypatch):
+    """USER 2026-12-11: preempt jobs keep 115 min, then every 20 min."""
+    _fake_squeue(env["tmp"], monkeypatch, rc=1, stderr="Socket timed out on send/recv")
+    job_start = int(time.time()) - 60
+    _slurm_env(monkeypatch, qos="gpu_preempt", start=job_start, end=job_start + 3 * 3600)
+    run_until_complete(manifest(env))
+    sched = [round(t - job_start) for t in _schedule(R.load_state(run_dir(env))["segments"][0])]
+    assert sched[:3] == [115 * 60, 135 * 60, 155 * 60]
+
+
+def test_late_segment_skips_past_schedule_times(env, monkeypatch):
+    """A segment starting 3.5 h into a job takes the next hourly time (4 h), not an immediate checkpoint for
+    each of the 1 h / 2 h / 3 h times already past."""
+    _fake_squeue(env["tmp"], monkeypatch, rc=1, stderr="Socket timed out on send/recv")
+    job_start = int(time.time()) - int(3.5 * 3600)
+    _slurm_env(monkeypatch, qos="regular", start=job_start, end=job_start + 6 * 3600)
+    run_until_complete(manifest(env))
+    seg = R.load_state(run_dir(env))["segments"][0]
+    assert [round(t - job_start) for t in _schedule(seg)] == [4 * 3600, 5 * 3600]
+    assert not [s for s in seg["signals_sent"] if s[1] == "schedule"]
+
+
+def test_no_fallback_outside_slurm(env, monkeypatch, capsys):
+    """Outside Slurm (laptop, workstation) there is no job end to miss: no warning, job_end_unknown False."""
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    run_until_complete(manifest(env))
+    seg = R.load_state(run_dir(env))["segments"][0]
+    assert seg["job_end_unknown"] is False and seg["job_times_source"] == "none"
+    assert "end time could not be read" not in capsys.readouterr().out
+
+
+def test_unparsable_squeue_times_fall_back_to_env(tmp_path, monkeypatch):
+    """squeue succeeding with times this parser cannot read (SLURM_TIME_FORMAT=relative) still uses
+    SLURM_JOB_START_TIME / SLURM_JOB_END_TIME for those fields."""
+    _fake_squeue(tmp_path, monkeypatch, rc=0, stdout="Ystday 10:00|Tomorr 02:00")
+    _slurm_env(monkeypatch, start=1765000000, end=1765014400)
+    assert R.slurm_job_times() == (1765000000.0, 1765014400.0, "env")
+
+
+def test_unknown_end_with_known_start_counts_from_the_segment(env, monkeypatch):
+    """squeue gives a readable start but no end ('Unknown'), no SLURM_JOB_END_TIME, regular QOS, default
+    schedule: the fallback is every 20 min (not the 60 min default) from the segment's start (not the job's:
+    from a job start 3 h 7 min ago the next 20-min mark would come 13 min after the segment starts)."""
+    job_start = time.time() - (3 * 3600 + 7 * 60)
+    start_s = _dt.datetime.fromtimestamp(job_start).strftime("%Y-%m-%dT%H:%M:%S")
+    _fake_squeue(env["tmp"], monkeypatch, rc=0, stdout=f"{start_s}|Unknown")
+    _slurm_env(monkeypatch, qos="regular")
+    t0 = time.time()
+    run_until_complete(manifest(env))
+    t1 = time.time()
+    seg = R.load_state(run_dir(env))["segments"][0]
+    assert seg["job_end_unknown"] is True and seg["job_times_source"] == "squeue"
+    sched = _schedule(seg)
+    assert t0 - 1 <= sched[0] - 60 * R.PREEMPT_EVERY_MIN <= t1
+    assert round(sched[1] - sched[0]) == 60 * R.PREEMPT_EVERY_MIN
+
+
+def test_stale_env_job_times_are_ignored(env, monkeypatch, capsys):
+    """A SLURM_JOB_END_TIME in the past (a stale environment value, squeue being down) is treated as unknown,
+    and SLURM_JOB_START_TIME with it: a stop file left by an earlier incarnation (written after that stale
+    start) must not refuse the segment."""
+    _fake_squeue(env["tmp"], monkeypatch, rc=1, stderr="Socket timed out on send/recv")
+    _slurm_env(monkeypatch, qos="regular", start=int(time.time()) - 7200, end=int(time.time()) - 600)
+    stop = env["tmp"] / "STOP"
+    stop.touch()
+    old = time.time() - 3600
+    os.utime(stop, (old, old))
+    monkeypatch.setenv(R.STOP_FILE_ENV, str(stop))
+    assert run_until_complete(manifest(env))[-1].status == "complete"
+    seg = R.load_state(run_dir(env))["segments"][0]
+    assert seg["job_end_unknown"] is True and seg["stop_at"] is None and seg["job_times_source"] == "none"
+    assert "it is in the past" in capsys.readouterr().out
+
+
+def test_squeue_end_in_the_past_means_not_enough_time(env, monkeypatch):
+    """An end time from squeue is real even when it has passed (the job is in its kill grace period): the
+    segment exits as 'not enough time left to start' (exit 75) instead of launching WarpX without a stop."""
+    now = time.time()
+    start, end = (_dt.datetime.fromtimestamp(x).strftime("%Y-%m-%dT%H:%M:%S") for x in (now - 3600, now - 20))
+    _fake_squeue(env["tmp"], monkeypatch, rc=0, stdout=f"{start}|{end}")
+    _slurm_env(monkeypatch, qos="regular")
+    res = R.run_resumable(manifest(env))
+    assert res.status == "checkpointed" and res.exit_code == R.EXIT_CHECKPOINTED
+    assert "not enough time" in res.detail
+    assert R.load_state(run_dir(env))["segments"] == []
+
+
+def test_lock_is_reentrant_within_a_process(tmp_path):
+    """run_resumable takes the lock, the segment inside ergoExo finds it held: only the first call took it,
+    and one release frees it."""
+    assert R.acquire_lock(tmp_path) is True
+    assert R.acquire_lock(tmp_path) is False
+    assert R.lock_holder(tmp_path / R.LOCK_DIR)[1]["pid"] == os.getpid()
+    R.release_lock(tmp_path)
+    assert R.lock_holder(tmp_path / R.LOCK_DIR) is None
+    R.release_lock(tmp_path)  # idempotent
+
+
+def test_lock_held_from_before_mlflow_until_the_end(env, monkeypatch):
+    """The lock is taken before ergoExo starts (so before any MLflow call) and is still the same lock while
+    the segment's post-processing runs; it is free afterwards."""
+    import adept
+    from adept.warpx.base import BaseWarpX
+
+    seen = {}
+    real_setup, real_post = adept.ergoExo.setup, BaseWarpX.post_process
+
+    def setup_probe(self, *a, **k):
+        seen["at_setup"] = R.lock_holder(run_dir(env) / R.LOCK_DIR)
+        return real_setup(self, *a, **k)
+
+    def post_probe(self, *a, **k):
+        seen["at_post"] = R.lock_holder(run_dir(env) / R.LOCK_DIR)
+        return real_post(self, *a, **k)
+
+    monkeypatch.setattr(adept.ergoExo, "setup", setup_probe)
+    monkeypatch.setattr(BaseWarpX, "post_process", post_probe)
+    assert R.run_resumable(manifest(env)).status == "complete"
+    assert seen["at_setup"] is not None and seen["at_setup"][1]["pid"] == os.getpid()
+    assert seen["at_post"] is not None and seen["at_post"][0] == seen["at_setup"][0]
+    assert R.lock_holder(run_dir(env) / R.LOCK_DIR) is None
+
+
+def test_live_holder_refused_before_mlflow_is_reopened(env):
+    """[sweep, finding 8's class] A second driver on a simulation another process is running must not
+    reopen (and then fail) its MLflow run: the run stays KILLED (checkpointed), not FAILED."""
+    first = R.run_resumable(manifest(env, stop_after=0.01))
+    assert first.status == "checkpointed"
+    lock_dir = run_dir(env) / R.LOCK_DIR
+    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        (lock_dir / str(R._lock_head(lock_dir) + 1)).write_text(
+            json.dumps({"job_id": None, "host": socket.gethostname(), "pid": holder.pid, "restart_count": 0})
+        )
+        with pytest.raises(RuntimeError, match="is locked by"):
+            R.run_resumable(manifest(env, stop_after=0.01))
+    finally:
+        holder.kill()
+        holder.wait()
+    assert mlflow_run(first.mlflow_run_id).info.status == "KILLED"
+
+
+@pytest.mark.parametrize(
+    ("names", "extra", "match"),
+    [
+        ("diag1 p", "p.format = plotfile\np.file_prefix = diags/diag\n", "plus digits"),
+        (
+            "diag1 c q",
+            "c.format = checkpoint\nc.file_prefix = diags/c\nq.format = plotfile\nq.file_prefix = diags/c1\n",
+            "plus digits",
+        ),
+        ("diag1 p", "p.format = plotfile\np.file_prefix = diags/diag1\n", "share the file prefix"),
+    ],
+)
+def test_prepare_deck_rejects_ambiguous_prefixes(names, extra, match):
+    """[sweep, finding 3] Output names that could belong to two diagnostics are refused up front."""
+    deck = DECK.replace("diagnostics.diags_names = diag1", f"diagnostics.diags_names = {names}") + extra
+    with pytest.raises(ValueError, match=match):
+        R.prepare_deck(_deck.parse_deck(deck))
+
+
+def test_prepare_deck_accepts_openpmd_prefix_extended_by_plotfile():
+    """An openPMD prefix is its own directory, so a plotfile prefix that extends it is unambiguous."""
+    deck = DECK.replace("diagnostics.diags_names = diag1", "diagnostics.diags_names = diag1 p")
+    R.prepare_deck(_deck.parse_deck(deck + "p.format = plotfile\np.file_prefix = diags/diag12\n"))
+
+
+def test_lock_not_shared_with_another_thread(tmp_path):
+    """Re-entrancy is per thread: another thread of the same process is refused, not let in."""
+    assert R.acquire_lock(tmp_path) is True
+    err = {}
+
+    def other():
+        try:
+            R.acquire_lock(tmp_path)
+        except RuntimeError as e:
+            err["e"] = str(e)
+
+    th = threading.Thread(target=other)
+    th.start()
+    th.join()
+    try:
+        assert "another thread" in err.get("e", "")
+    finally:
+        R.release_lock(tmp_path)
+
+
+@pytest.mark.parametrize("end", ["checkpointed", "complete"])
+def test_lock_held_until_run_resumable_finishes(env, monkeypatch, end):
+    """The segment must not release a lock run_resumable took: it is still held when run_resumable marks the
+    MLflow run KILLED (checkpointed) and when it saves the 'complete' state."""
+    from adept import patched_mlflow as pm
+
+    seen = []
+    real_terminated, real_save = pm.tracking.MlflowClient.set_terminated, R.save_state
+
+    def terminated_probe(self, *a, **k):
+        seen.append(R.lock_holder(run_dir(env) / R.LOCK_DIR))
+        return real_terminated(self, *a, **k)
+
+    def save_probe(rd, state):
+        if state.get("status") == "complete":
+            seen.append(R.lock_holder(Path(rd) / R.LOCK_DIR))
+        return real_save(rd, state)
+
+    monkeypatch.setattr(pm.tracking.MlflowClient, "set_terminated", terminated_probe)
+    monkeypatch.setattr(R, "save_state", save_probe)
+    res = R.run_resumable(manifest(env, stop_after=0.01 if end == "checkpointed" else None))
+    assert res.status == end
+    assert seen and all(h is not None and h[1]["pid"] == os.getpid() for h in seen), seen
+    assert R.lock_holder(run_dir(env) / R.LOCK_DIR) is None
+
+
+@pytest.mark.parametrize(
+    ("block", "qos", "expected"),
+    [
+        ({}, None, (60.0, 60.0)),
+        ({}, "gpu_preempt", (115.0, 20.0)),
+        ({"checkpoint_first_after": 30}, None, (30.0, 60.0)),  # every keeps its default
+        ({"checkpoint_first_after": 30}, "gpu_preempt", (30.0, 20.0)),
+        ({"checkpoint_every": 10}, None, (10.0, 10.0)),  # first = every
+        ({"checkpoint_every": None}, None, (None, None)),  # off
+        ({"checkpoint_every": None, "checkpoint_first_after": 45}, None, (45.0, None)),  # one checkpoint
+    ],
+)
+def test_schedule_keys_default_independently(block, qos, expected):
+    """A schedule key left out takes the QOS default; only an explicit null turns periodic checkpoints off."""
+    rcfg = R.RestartConfig.from_warpx_cfg({"restart": block})
+    assert rcfg.schedule_minutes(qos) == expected
+
+
+def test_overdue_scheduled_checkpoints_coalesce(tmp_path):
+    """Several scheduled times that fell due before WarpX was ready produce one SIGUSR2, not one each."""
+
+    class FakeProc:
+        def __init__(self):
+            self.sent = []
+
+        def poll(self):
+            return None
+
+        def send_signal(self, sig):
+            self.sent.append(sig)
+
+    now = time.time()
+    mon = R.SegmentMonitor(
+        run_dir=tmp_path,
+        chk_prefix="restart/chk",
+        schedule=[now - 30, now - 20, now - 10, now + 3600],
+        stop_at=None,
+        stop_file=None,
+        trusted_steps=set(),
+        poll=0.01,
+        prune_every=1e9,
+    )
+    proc = FakeProc()
+    mon.start(proc)
+    time.sleep(0.1)
+    assert proc.sent == [], "nothing before WarpX is ready"
+    mon.on_stdout_line("STEP 1 ends. TIME = 1e-15 DT = 1e-15")
+    time.sleep(0.2)
+    mon.stop()
+    assert proc.sent == [R.CHECKPOINT_SIGNAL]
