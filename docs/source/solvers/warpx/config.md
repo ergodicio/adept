@@ -153,7 +153,9 @@ by mistake fails without marking the running simulation FAILED. The segment then
    left (deleted by hand or purged from scratch), the segment refuses to start rather than silently
    starting the simulation over.
 2. Rewinds the outputs to that step: reduced-table rows and openPMD / plotfile / histogram dumps
-   labelled with a later step are moved to `rewound/segment-<k>/` — WarpX replays those steps.
+   labelled with a later step are moved to `rewound/segment-<k>/` — WarpX replays those steps. This
+   includes BoundaryScraping's per-boundary series (`<prefix>/particles_at_<edge>/`), so scraped
+   particles from discarded steps are not counted twice.
    Diagnostic cadences in WarpX are absolute step numbers, so a restarted series is identical to an
    uninterrupted one.
 3. Runs WarpX with `amr.restart=<checkpoint>` on the command line (the `inputs` file is the same for

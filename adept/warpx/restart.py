@@ -345,11 +345,11 @@ def prepare_deck(base: _deck.Deck) -> PreparedDeck:
         if dtype[n] in ("BackTransformed", "TimeAveraged"):
             errors.append(f"{n}: diag_type {dtype[n]} keeps state that WarpX checkpoints do not save")
             continue
+        enc = str(deck.get(f"{n}.openpmd_encoding") or "f").strip().lower()
+        if fmt[n] == "openpmd" and enc in ("g", "v"):  # BoundaryScraping included
+            errors.append(f"{n}.openpmd_encoding = {enc}: a restart recreates the single series file; use f")
         if dtype[n] == "BoundaryScraping":
             continue  # keep dump_last_timestep: a stop flushes the scraping buffer
-        enc = str(deck.get(f"{n}.openpmd_encoding") or "f").strip().lower()
-        if fmt[n] == "openpmd" and enc in ("g", "v"):
-            errors.append(f"{n}.openpmd_encoding = {enc}: a restart recreates the single series file; use f")
         dlt = deck.get(f"{n}.dump_last_timestep")
         if dlt is None:
             deck[f"{n}.dump_last_timestep"] = 0
@@ -895,12 +895,17 @@ def rewind_outputs(run_dir: Path, deck: _deck.Deck, step: int, dest_root: Path) 
     prefixes = [run_dir / p for p in _all_diag_prefixes(deck)]
     for _name, fmt, prefix_s in _full_diags(deck):
         prefix = run_dir / prefix_s
-        if prefix.is_dir():  # openPMD series directory
-            for e in sorted(prefix.iterdir()):
-                m = _OPENPMD_ITER_RE.match(e.name)
-                if m and int(m.group(1)) > step:
-                    _move_aside(e, run_dir, dest_root)
-                    moved += 1
+        if prefix.is_dir():
+            # An openPMD series directory; a BoundaryScraping diagnostic instead writes one series per
+            # boundary inside it (<prefix>/particles_at_<edge>/openpmd_<step>.h5, WarpX
+            # BoundaryScrapingDiagnostics), which must be rewound the same way.
+            series = [prefix, *(d for d in sorted(prefix.glob("particles_at_*")) if d.is_dir())]
+            for sdir in series:
+                for e in sorted(sdir.iterdir()):
+                    m = _OPENPMD_ITER_RE.match(e.name)
+                    if m and int(m.group(1)) > step:
+                        _move_aside(e, run_dir, dest_root)
+                        moved += 1
         if fmt == "plotfile" and prefix.parent.is_dir():
             for e in sorted(prefix.parent.iterdir()):
                 if _prefix_owner(e, prefixes) != prefix or e.name == prefix.name:

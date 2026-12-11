@@ -155,6 +155,11 @@ def test_prepare_deck_reuses_existing_checkpoint_diag():
         ),
         ("warpx.checkpoint_signals = USR1\n", "both"),
         ("warpx.random_seed = 0\n", "must be > 0"),
+        (
+            "diagnostics.diags_names = diag1 scr\nscr.diag_type = BoundaryScraping\nscr.format = openpmd\n"
+            "scr.openpmd_encoding = g\n",
+            "scr.openpmd_encoding = g",
+        ),
     ],
 )
 def test_prepare_deck_rejects(extra, match):
@@ -1143,3 +1148,56 @@ def test_overdue_scheduled_checkpoints_coalesce(tmp_path):
     time.sleep(0.2)
     mon.stop()
     assert proc.sent == [R.CHECKPOINT_SIGNAL]
+
+
+_SCRAPING_DECK = (
+    "diagnostics.diags_names = diag1 scr\n"
+    "diag1.diag_type = Full\ndiag1.format = openpmd\ndiag1.intervals = 10\n"
+    "scr.diag_type = BoundaryScraping\nscr.format = openpmd\nscr.file_prefix = diags/scr\n"
+)
+
+
+def test_rewind_moves_boundary_scraping_dumps_in_edge_dirs(tmp_path):
+    """#398 review (P1): BoundaryScraping writes <prefix>/particles_at_<edge>/openpmd_<step>.h5. A restart from
+    step 20 must move the later dumps of every edge, including an off-cadence one flushed by an interrupted
+    stop (35), and keep the earlier ones."""
+    edges = {"zlo": [20, 35], "zhi": [10, 40]}
+    for edge, steps in edges.items():
+        d = tmp_path / "diags/scr" / f"particles_at_{edge}"
+        d.mkdir(parents=True)
+        for st in steps:
+            (d / f"openpmd_{st:06d}.h5").write_bytes(b"x")
+    rew = R.rewind_outputs(tmp_path, _deck.parse_deck(_SCRAPING_DECK), 20, tmp_path / "rewound/segment-003")
+    assert rew["moved"] == 2
+    left = sorted(str(p.relative_to(tmp_path)) for p in (tmp_path / "diags/scr").rglob("*.h5"))
+    assert left == ["diags/scr/particles_at_zhi/openpmd_000010.h5", "diags/scr/particles_at_zlo/openpmd_000020.h5"]
+    aside = sorted(str(p.relative_to(tmp_path / "rewound/segment-003")) for p in tmp_path.rglob("rewound/**/*.h5"))
+    assert aside == ["diags/scr/particles_at_zhi/openpmd_000040.h5", "diags/scr/particles_at_zlo/openpmd_000035.h5"]
+
+
+def test_rewound_scraping_dataset_excludes_discarded_records(tmp_path):
+    """#398 review (P1), end to end on real openPMD particle data (the smoke-1d dumps at steps 0/50/100 stand in
+    for one edge's scraping series): after a rewind to step 50, SCRAPED/<species>/<edge>.nc built by
+    io.save_run_datasets equals the dataset of a series holding only steps 0 and 50."""
+    import xarray as xr
+
+    from adept.warpx import io as wio
+
+    src = FIXTURE_RUN / "diags" / "diag1"
+    run, ref = tmp_path / "run", tmp_path / "ref"
+    for root, steps in ((run, (0, 50, 100)), (ref, (0, 50))):
+        edge = root / "diags/scr/particles_at_zlo"
+        edge.mkdir(parents=True)
+        for st in steps:
+            shutil.copy(src / f"openpmd_{st:06d}.h5", edge / f"openpmd_{st:06d}.h5")
+    R.rewind_outputs(run, _deck.parse_deck(_SCRAPING_DECK), 50, run / "rewound/segment-002")
+    species = wio.list_species(ref / "diags/scr/particles_at_zlo")
+    assert species, "the fixture dumps should contain particles"
+    rels = [f"SCRAPED/{sp}/zlo" for sp in species]
+    wio.save_run_datasets(run, tmp_path / "out-run", diagnostics=rels)
+    wio.save_run_datasets(ref, tmp_path / "out-ref", diagnostics=rels)
+    for rel in rels:
+        got, want = tmp_path / "out-run" / f"{rel}.nc", tmp_path / "out-ref" / f"{rel}.nc"
+        assert want.is_file(), f"reference {rel}.nc was not written"
+        with xr.open_dataset(got) as a, xr.open_dataset(want) as b:
+            xr.testing.assert_equal(a.load(), b.load())
