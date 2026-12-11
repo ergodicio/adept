@@ -67,7 +67,7 @@ from . import deck as _deck
 EXIT_CHECKPOINTED = 75
 
 STATE_FILE = "adept_restart.json"
-LOCK_FILE = "adept_restart.lock"
+LOCK_DIR = ".adept_restart.lock"
 BASE_DECK_FILE = "inputs.base"
 SEGMENTS_DIR = "segments"
 REWOUND_DIR = "rewound"
@@ -494,71 +494,102 @@ def _lock_is_stale(holder: dict, me: dict) -> bool:
     return same_host and not _pid_alive(holder.get("pid", -1))
 
 
-_HELD_LOCKS: set[Path] = set()
+# ---- numbered exclusive lock -------------------------------------------------
+# A lock is a directory of numbered files. Each acquisition creates the next number ``<n>`` (holder identity as
+# JSON) by an exclusive hard link of a fully written temporary file; the lock is held by the highest number,
+# and is free when that number has a ``<n>.released`` marker. No file is ever removed or renamed, so creating
+# ``<n+1>`` succeeds for exactly one contender, and only while ``<n>`` is the highest: taking over a stale
+# holder never leaves a moment in which the lock looks free (a rename-aside or unlink would), and a contender
+# with an out-of-date view simply fails to create its number and looks again. A directory listing that misses
+# a just-created entry is harmless for the same reason. Each acquisition adds at most two small files.
+
+
+def _lock_head(lock_dir: Path) -> int | None:
+    try:
+        nums = [int(e.name) for e in lock_dir.iterdir() if e.name.isdigit()]
+    except FileNotFoundError:
+        return None
+    return max(nums) if nums else None
+
+
+def lock_holder(lock_dir: Path) -> tuple[int, dict] | None:
+    """``(number, holder identity)`` of the live holder, or None when the lock is free."""
+    lock_dir = Path(lock_dir)
+    head = _lock_head(lock_dir)
+    if head is None or (lock_dir / f"{head}.released").exists():
+        return None
+    try:
+        return head, json.loads((lock_dir / str(head)).read_text())
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        return head, {}
+
+
+def numbered_lock_acquire(lock_dir: Path, me: dict, is_stale, tries: int = 50) -> tuple[int | None, dict | None]:
+    """Try to take the lock in ``lock_dir``: ``(n, None)`` when acquired as number ``n``, ``(None, holder)``
+    when a live holder has it. ``is_stale(holder)`` decides whether a holder that never released is gone."""
+    lock_dir = Path(lock_dir)
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(me)
+    for _ in range(tries):
+        head = _lock_head(lock_dir)
+        if head is not None and not (lock_dir / f"{head}.released").exists():
+            try:
+                holder = json.loads((lock_dir / str(head)).read_text())
+            except FileNotFoundError:
+                continue
+            except ValueError:
+                holder = {}
+            if not is_stale(holder):
+                return None, holder
+        # The number after the one just judged free or stale, never a fresh reading: if another contender has
+        # created head + 1 meanwhile, the link below fails and the new holder is judged on the next pass.
+        n = (head or 0) + 1
+        tmp = lock_dir / f".tmp.{socket.gethostname()}.{os.getpid()}.{time.time_ns()}"
+        tmp.write_text(payload)
+        try:
+            os.link(tmp, lock_dir / str(n))
+        except FileExistsError:
+            continue  # another contender created n first (or our view was out of date): look again
+        finally:
+            tmp.unlink(missing_ok=True)
+        return n, None
+    raise RuntimeError(f"could not acquire the lock in {lock_dir} after {tries} attempts")
+
+
+def numbered_lock_release(lock_dir: Path, n: int) -> None:
+    """Mark number ``n`` released (only its holder calls this)."""
+    marker = Path(lock_dir) / f"{n}.released"
+    with contextlib.suppress(FileExistsError):
+        marker.write_text(json.dumps({"released": _now_iso(), "pid": os.getpid()}))
+
+
+_HELD_LOCKS: dict[Path, int] = {}
 
 
 def acquire_lock(run_dir: Path) -> dict:
-    """Exclusive per-run-directory lock. Stale locks — the holder's Slurm job is
-    gone, an earlier incarnation of this requeued job, or a dead process on this
-    host — are taken over; a live holder (or one whose state is unknown) raises.
-
-    The lock file is written to a temporary name and hard-linked into place, so
-    it is never seen half-written. A stale lock is taken over by renaming it to
-    a unique name and checking that the renamed file is the one judged stale; if
-    another process replaced it in between, its lock is linked back.
-    """
-    p = Path(run_dir) / LOCK_FILE
+    """Exclusive per-run-directory lock (``<run_dir>/.adept_restart.lock/``, see above). A stale holder — its
+    Slurm job is gone, an earlier incarnation of this requeued job, or a dead process on this host — is
+    superseded; a live holder, or one whose state is unknown, raises."""
+    lock_dir = Path(run_dir) / LOCK_DIR
     me = _job_identity()
-    tag = f"{me['host']}.{me['pid']}"
-    for _ in range(5):
-        tmp = p.with_name(f".{p.name}.{tag}.{time.time_ns()}.tmp")
-        tmp.write_text(json.dumps(me))
-        try:
-            os.link(tmp, p)
-        except FileExistsError:
-            pass
-        else:
-            _HELD_LOCKS.add(Path(run_dir))
-            return me
-        finally:
-            tmp.unlink(missing_ok=True)
-        try:
-            raw = p.read_text()
-        except FileNotFoundError:
-            continue
-        try:
-            holder = json.loads(raw)
-        except ValueError:
-            holder = {}
-        if not _lock_is_stale(holder, me):
-            raise RuntimeError(
-                f"Run directory {run_dir} is locked by {holder} (still running, or its state is unknown). "
-                f"If that is wrong, remove {p}."
-            )
-        aside = p.with_name(f"{p.name}.stale.{tag}.{time.time_ns()}")
-        try:
-            os.rename(p, aside)
-        except FileNotFoundError:
-            continue
-        if aside.read_text() != raw:  # another process took the lock over meanwhile: give it back
-            with contextlib.suppress(OSError):
-                os.link(aside, p)
-        else:
-            print(f"[restart] took over stale lock held by {holder}")
-        aside.unlink(missing_ok=True)
-    raise RuntimeError(f"Could not acquire {p}")
+    n, holder = numbered_lock_acquire(lock_dir, me, lambda h: _lock_is_stale(h, me))
+    if n is None:
+        head = _lock_head(lock_dir)
+        raise RuntimeError(
+            f"Run directory {run_dir} is locked by {holder} (still running, or its state is unknown). If that "
+            f"holder is really gone, mark it released: touch {lock_dir / f'{head}.released'}"
+        )
+    _HELD_LOCKS[Path(run_dir)] = n
+    return me
 
 
 def release_lock(run_dir: Path) -> None:
-    """Remove the lock if this process holds it (safe to call more than once)."""
-    _HELD_LOCKS.discard(Path(run_dir))
-    p = Path(run_dir) / LOCK_FILE
-    try:
-        holder = json.loads(p.read_text())
-    except Exception:
-        return
-    if holder.get("pid") == os.getpid() and holder.get("host") == socket.gethostname():
-        p.unlink(missing_ok=True)
+    """Release the lock if this process holds it (safe to call more than once)."""
+    n = _HELD_LOCKS.pop(Path(run_dir), None)
+    if n is not None:
+        numbered_lock_release(Path(run_dir) / LOCK_DIR, n)
 
 
 @atexit.register

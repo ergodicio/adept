@@ -133,7 +133,12 @@ If neither schedule field is given, jobs in a QOS whose name contains `preempt` 
 when they stop.
 
 **How a segment runs.** The segment takes a lock on the run directory and resumes the simulation's
-MLflow run. It then:
+MLflow run. The lock is a directory of numbered files: each segment creates the next number, the highest
+number is the holder, and a `<n>.released` marker frees it. A holder that never released (its Slurm job
+is gone, an earlier incarnation of a requeued job, or a dead process on the same host) is superseded by
+creating the next number; nothing is ever deleted, so two segments can never hold the lock at once. If
+a holder is reported as live but is really gone, `touch .adept_restart.lock/<n>.released`. The segment
+then:
 
 1. Picks the restart checkpoint: the newest one whose payload is complete (every `Level_<n>/DM` file,
    which WarpX writes after all field and particle data) *and* that WarpX demonstrably finished
@@ -199,7 +204,7 @@ Slurm job, restart checkpoint, end step, why it stopped); metrics `restart_segme
 ```
 <run_dir>/inputs, inputs.base       deck WarpX runs / deck as configured
 <run_dir>/adept_restart.json        segments, status, MLflow run id
-<run_dir>/adept_restart.lock        held while a segment runs
+<run_dir>/.adept_restart.lock/      run-directory lock (numbered files, see above)
 <run_dir>/restart/chk<step>/        checkpoints (newest complete only)
 <run_dir>/rewound/segment-<k>/      outputs replaced by a restart
 <run_dir>/segments/<k>/             per-segment record (also in MLflow)

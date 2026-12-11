@@ -383,7 +383,8 @@ def test_live_lock_holder_is_refused(env):
     rd.mkdir(parents=True)
     holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
-        (rd / R.LOCK_FILE).write_text(
+        (rd / R.LOCK_DIR).mkdir()
+        (rd / R.LOCK_DIR / "1").write_text(
             json.dumps({"job_id": None, "host": socket.gethostname(), "pid": holder.pid, "restart_count": 0})
         )
         with pytest.raises(RuntimeError, match="is locked by"):
@@ -606,31 +607,98 @@ def test_slurm_job_active_failure_is_unknown(tmp_path, monkeypatch, rc, stdout, 
     assert R._slurm_job_active("12345") is expected
 
 
-def test_stale_lock_takeover_does_not_steal_a_fresh_lock(tmp_path, monkeypatch):
-    """[5] Two processes judge the same stale lock: the one that comes second must not remove the first one's
-    fresh lock."""
-    lock = tmp_path / R.LOCK_FILE
-    lock.write_text(json.dumps({"job_id": None, "host": socket.gethostname(), "pid": 999999, "restart_count": 0}))
-    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-    fresh = json.dumps({"job_id": None, "host": socket.gethostname(), "pid": holder.pid, "restart_count": 0})
-    real = R._lock_is_stale
-    calls = {"n": 0}
+@pytest.mark.parametrize("released_between", [False, True])
+def test_stale_takeover_never_lets_two_holders_in(tmp_path, released_between):
+    """[5] The reviewer's interleaving: B judges the dead holder stale; before B creates its own lock, A takes
+    the lock over and C tries too (and, in the second case, A releases and D takes it). Exactly one holder at
+    every moment; B and C are refused; A's / D's lock file is never touched."""
+    d = tmp_path / "lock"
+    d.mkdir()
+    (d / "1").write_text(json.dumps({"pid": "dead"}))
 
-    def judged_then_replaced(h, me):
-        calls["n"] += 1
-        if calls["n"] == 1:  # another process takes the stale lock over right after we read it
-            lock.write_text(fresh)
-            return True
-        return real(h, me)
+    def is_stale(h):
+        return h.get("pid") == "dead"
 
-    monkeypatch.setattr(R, "_lock_is_stale", judged_then_replaced)
+    out = {}
+
+    def b_is_stale(h):
+        if h.get("pid") == "dead" and "A" not in out:  # B has decided; the others act before B creates "2"
+            out["A"] = R.numbered_lock_acquire(d, {"pid": "A"}, is_stale)
+            out["C"] = R.numbered_lock_acquire(d, {"pid": "C"}, is_stale)
+            if released_between:
+                R.numbered_lock_release(d, 2)
+                out["D"] = R.numbered_lock_acquire(d, {"pid": "D"}, is_stale)
+        return is_stale(h)
+
+    out["B"] = R.numbered_lock_acquire(d, {"pid": "B"}, b_is_stale)
+    winner, n = ("D", 3) if released_between else ("A", 2)
+    assert out["A"] == (2, None)
+    assert out["C"] == (None, {"pid": "A"})
+    if released_between:
+        assert out["D"] == (3, None)
+    assert out["B"] == (None, {"pid": winner}), "B must see the new holder, not take the lock"
+    assert R.lock_holder(d) == (n, {"pid": winner})
+    assert json.loads((d / "2").read_text()) == {"pid": "A"}
+
+
+_RACE_SCRIPT = """
+import json, sys, time
+from pathlib import Path
+from adept.warpx import restart as R
+
+root, i, rounds = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+(root / f"ready.{i}").touch()
+while not (root / "go").exists():
+    time.sleep(0.005)
+t0 = float((root / "go").read_text())
+me = R._job_identity()
+out = []
+for r in range(rounds):
+    while time.time() < t0 + 0.5 * r:
+        pass
+    n, holder = R.numbered_lock_acquire(root / f"round{r}", me, lambda h: R._lock_is_stale(h, me))
+    out.append(n)
+print(json.dumps(out), flush=True)
+while not (root / "done").exists():  # winners stay alive until every round is judged
+    time.sleep(0.01)
+"""
+
+
+def test_numbered_lock_multiprocess_race(tmp_path, monkeypatch):
+    """[5] 8 processes race for one stale lock in each of 5 rounds (released at the same instant).
+    Criterion fixed before running: in every round exactly one process acquires, as number 2."""
+    monkeypatch.delenv("SLURM_JOB_ID", raising=False)
+    nproc, rounds = 8, 5
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    for r in range(rounds):
+        (tmp_path / f"round{r}").mkdir()
+        (tmp_path / f"round{r}" / "1").write_text(
+            json.dumps({"job_id": None, "host": socket.gethostname(), "pid": dead.pid, "restart_count": 0})
+        )
+    script = tmp_path / "race.py"
+    script.write_text(_RACE_SCRIPT)
+    procs = [
+        subprocess.Popen(
+            [sys.executable, str(script), str(tmp_path), str(i), str(rounds)], stdout=subprocess.PIPE, text=True
+        )
+        for i in range(nproc)
+    ]
     try:
-        with pytest.raises(RuntimeError, match="is locked by"):
-            R.acquire_lock(tmp_path)
-        assert lock.read_text() == fresh, "the other process's lock must be put back"
+        deadline = time.time() + 120
+        while len(list(tmp_path.glob("ready.*"))) < nproc:
+            assert time.time() < deadline, "race processes did not start"
+            assert all(p.poll() is None for p in procs), "a race process exited early"
+            time.sleep(0.05)
+        (tmp_path / "go").write_text(str(time.time() + 0.5))
+        results = [json.loads(p.stdout.readline()) for p in procs]
     finally:
-        holder.kill()
-        holder.wait()
+        (tmp_path / "done").touch()
+        for p in procs:
+            p.wait(timeout=60)
+    for r in range(rounds):
+        got = [res[r] for res in results]
+        assert got.count(2) == 1 and got.count(None) == nproc - 1, f"round {r}: {got}"
 
 
 def test_crash_by_signal_is_a_failure_not_a_stop(env, monkeypatch):
@@ -718,4 +786,4 @@ def test_lock_released_when_ergoexo_fails_after_the_solve(env, monkeypatch):
     monkeypatch.setattr(BaseWarpX, "post_process", boom)
     with pytest.raises(RuntimeError, match="never started"):
         R.run_resumable(manifest(env))
-    assert not (run_dir(env) / R.LOCK_FILE).exists()
+    assert R.lock_holder(run_dir(env) / R.LOCK_DIR) is None
