@@ -20,8 +20,8 @@ wheels = [
 name = "adept"
 version = "0.1.0"
 source = { editable = "." }
+default-groups = ["legacy-tracking"]
 dependencies = [
-    { name = "boto3" },
     { name = "diffrax" },
     { name = "equinox" },
     { name = "h5netcdf" },
@@ -29,7 +29,6 @@ dependencies = [
     { name = "jax" },
     { name = "lineax" },
     { name = "matplotlib" },
-    { name = "mlflow" },
     { name = "numpy" },
     { name = "optax" },
     { name = "pint" },
@@ -46,6 +45,8 @@ dependencies = [
 
 [package.optional-dependencies]
 dev = [
+    { name = "boto3" },
+    { name = "mlflow" },
     { name = "myst-parser" },
     { name = "pre-commit" },
     { name = "pytest" },
@@ -70,15 +71,25 @@ gpu = [
     { name = "jax", extra = ["cuda12"] },
     { name = "nvidia-ml-py" },
 ]
+mlflow = [
+    { name = "boto3" },
+    { name = "mlflow" },
+]
 native = [
     { name = "cloudpickle" },
+]
+
+[package.dev-dependencies]
+legacy-tracking = [
+    { name = "boto3" },
+    { name = "mlflow" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "adept", marker = "extra == 'docs'" },
-    { name = "adept", extras = ["docs"], marker = "extra == 'dev'" },
-    { name = "boto3" },
+    { name = "adept", extras = ["docs", "mlflow"], marker = "extra == 'dev'" },
+    { name = "boto3", marker = "extra == 'mlflow'" },
     { name = "cloudpickle", marker = "extra == 'native'" },
     { name = "diffrax" },
     { name = "equinox" },
@@ -88,7 +99,7 @@ requires-dist = [
     { name = "jax", extras = ["cuda12"], marker = "extra == 'gpu'" },
     { name = "lineax" },
     { name = "matplotlib" },
-    { name = "mlflow" },
+    { name = "mlflow", marker = "extra == 'mlflow'" },
     { name = "myst-parser", marker = "extra == 'docs'", specifier = ">=4.0" },
     { name = "numpy" },
     { name = "nvidia-ml-py", marker = "extra == 'gpu'" },
@@ -112,7 +123,13 @@ requires-dist = [
     { name = "typeguard", marker = "extra == 'dev'" },
     { name = "xarray" },
 ]
-provides-extras = ["cpu", "native", "gpu", "docs", "dev"]
+provides-extras = ["cpu", "mlflow", "native", "gpu", "docs", "dev"]
+
+[package.metadata.requires-dev]
+legacy-tracking = [
+    { name = "boto3" },
+    { name = "mlflow" },
+]
 
 [[package]]
 name = "alabaster"

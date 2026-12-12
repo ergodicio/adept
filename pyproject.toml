@@ -18,10 +18,6 @@ dependencies = [
     "numpy",
     "tqdm",
     "xarray",
-    "mlflow",
-    # MLflow's S3 artifact store imports boto3 at runtime. Keep this explicit so
-    # generic AWS Batch images work from a frozen ADEPT lockfile.
-    "boto3",
     "h5netcdf",
     "optax",
     "pint",
@@ -40,6 +36,8 @@ Documentation = "https://ergodicio.github.io/adept/"
 
 [project.optional-dependencies]
 cpu = []
+# MLflow needs boto3 at runtime for direct S3 artifact access.
+mlflow = ["mlflow", "boto3"]
 native = ["cloudpickle"]
 gpu = [
     "jax[cuda12]",
@@ -60,8 +58,14 @@ dev = [
     "pytest-cov",
     "pytest-regressions",
     "typeguard",
-    "adept[docs]",
+    "adept[docs,mlflow]",
 ]
+
+[dependency-groups]
+legacy-tracking = ["mlflow", "boto3"]
+
+[tool.uv]
+default-groups = ["legacy-tracking"]
 
 [build-system]
 requires = ["hatchling", "hatch-vcs", "toml"]
