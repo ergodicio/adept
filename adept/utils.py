@@ -86,15 +86,15 @@ def download_file(fname, artifact_uri, destination_path):
 
 
 def is_job_done(run_id):
-    from mlflow.tracking import MlflowClient
+    from . import patched_mlflow as mlflow
 
-    return MlflowClient().get_run(run_id).data.tags["status"] == "completed"
+    return mlflow.tracking.MlflowClient().get_run(run_id).data.tags["status"] == "completed"
 
 
 def get_this_metric_of_this_run(metric_name, run_id):
-    from mlflow.tracking import MlflowClient
+    from . import patched_mlflow as mlflow
 
-    run = MlflowClient().get_run(run_id)
+    run = mlflow.tracking.MlflowClient().get_run(run_id)
     return run.data.metrics[metric_name]
 
 

@@ -2,6 +2,8 @@ import subprocess
 import sys
 import textwrap
 
+import pytest
+
 
 def run_isolated_python(source: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -206,6 +208,54 @@ def test_loading_mlflow_adapter_classes_does_not_import_mlflow_until_used():
         assert MLflowTracker.__name__ == "MLflowTracker"
         assert MLflowArtifactSink.__name__ == "MLflowArtifactSink"
         assert "mlflow" not in sys.modules
+        """
+    )
+
+    assert process.returncode == 0, process.stderr
+
+
+@pytest.mark.parametrize(
+    ("helper_name", "args", "expected"),
+    [
+        ("is_job_done", ("test-run",), True),
+        ("get_this_metric_of_this_run", ("loss", "test-run"), 0.25),
+    ],
+)
+def test_legacy_run_lookup_lazily_uses_the_ajax_api(helper_name, args, expected):
+    process = run_isolated_python(
+        f"""
+        import json
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from adept import utils
+
+        assert "mlflow" not in sys.modules
+        assert "adept.patched_mlflow" not in sys.modules
+
+        import mlflow
+
+        mlflow.set_tracking_uri("https://tracking.example")
+        response = SimpleNamespace(
+            status_code=200,
+            text=json.dumps({{
+                "run": {{
+                    "info": {{"run_id": "test-run", "status": "FINISHED"}},
+                    "data": {{
+                        "tags": [{{"key": "status", "value": "completed"}}],
+                        "metrics": [{{"key": "loss", "value": 0.25}}],
+                    }},
+                }},
+            }}),
+        )
+        with patch("mlflow.utils.rest_utils.http_request", return_value=response) as request:
+            assert getattr(utils, {helper_name!r})(*{args!r}) == {expected!r}
+
+        request.assert_called_once()
+        assert request.call_args.kwargs["endpoint"] == "/ajax-api/2.0/mlflow/runs/get", request.call_args
+        assert request.call_args.kwargs["method"] == "GET"
+        assert request.call_args.kwargs["params"]["run_id"] == "test-run"
         """
     )
 
