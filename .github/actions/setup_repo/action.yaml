@@ -5,7 +5,6 @@ inputs:
   python-version:
     description: "Python version to use"
     required: true
-    type: string
 
 runs:
   using: "composite"

@@ -27,6 +27,8 @@ jobs:
     outputs:
       run_all: ${{ steps.force.outputs.run_all }}
       base: ${{ steps.filter.outputs.base }}
+      hermite_poisson: ${{ steps.filter.outputs.hermite_poisson }}
+      hermite_legendre: ${{ steps.filter.outputs.hermite_legendre }}
       lpse2d: ${{ steps.filter.outputs.lpse2d }}
       lpse2d_cpp: ${{ steps.filter.outputs.lpse2d_cpp }}
       vlasov1d: ${{ steps.filter.outputs.vlasov1d }}
@@ -55,7 +57,7 @@ jobs:
           shared: &shared
             - 'pyproject.toml'
             - 'uv.lock'
-            - 'run.py'
+            - 'adept/_jax_helpers.py'
             - '.github/workflows/cpu-tests.yaml'
             - '.github/actions/setup_repo/**'
             - 'tests/conftest.py'
@@ -70,11 +72,30 @@ jobs:
             - 'adept/mlflow_logging.py'
             - 'adept/patched_mlflow.py'
             - 'adept/driftdiffusion.py'
+          # The CLI is exercised by the base tests and handles WarpX restarts.
+          # Solver suites call the Python API directly.
           base:
             - *shared
+            - 'run.py'
             - 'adept/core/**'
             - 'tests/test_architecture/**'
             - 'tests/test_base/**'
+          hermite_poisson:
+            - *shared
+            - 'adept/_hermite_poisson_1d/**'
+            - 'adept/hermite_poisson_1d.py'
+            - 'configs/hermite-poisson-1d/**'
+            - 'tests/test_hermite_poisson_1d/**'
+            # WaveSolver and the Hermite-Fourier parity reference.
+            - 'adept/_vlasov1d/**'
+            - 'adept/_spectrax1d/**'
+            - 'adept/core/**'
+          hermite_legendre:
+            - *shared
+            - 'adept/_hermite_legendre_1d/**'
+            - 'adept/hermite_legendre_1d.py'
+            - 'configs/hermite-legendre-1d/**'
+            - 'tests/test_hermite_legendre_1d/**'
           lpse2d:
             - *shared
             - 'adept/_lpse2d/**'
@@ -125,6 +146,7 @@ jobs:
             - 'tests/test_osiris/**'
           warpx:
             - *shared
+            - 'run.py'
             - 'adept/warpx/**'
             - 'tests/test_warpx/**'
 
@@ -183,28 +205,8 @@ jobs:
     - name: Test with pytest
       env:
         OMPI_MCA_rmaps_base_oversubscribe: '1'
+      # Includes test_native.py and test_observations.py with the native extras above.
       run: uv run --locked pytest tests/test_vlasov1d --ignore=tests/test_vlasov1d/test_config_regression.py
-
-  test-native-vlasov1d:
-    needs: changes
-    if: needs.changes.outputs.run_all == 'true' || needs.changes.outputs.vlasov1d == 'true'
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@v7
-    - uses: ./.github/actions/setup_repo
-      with:
-        python-version: '3.11'
-    - name: Install native validation dependencies
-      run: |
-        sudo apt-get update
-        packages=(pkg-config libfftw3-dev libopenmpi-dev openmpi-bin)
-        if ! command -v cmake >/dev/null; then packages+=(cmake); fi
-        sudo apt-get install -y --no-install-recommends "${packages[@]}"
-        uv sync --extra dev --extra native --frozen
-    - name: Test native backend
-      env:
-        OMPI_MCA_rmaps_base_oversubscribe: '1'
-      run: uv run --locked pytest tests/test_vlasov1d/test_native.py tests/test_vlasov1d/test_observations.py
 
   test-farsight1d:
     needs: changes
@@ -296,6 +298,8 @@ jobs:
       run: uv run --locked pytest tests/test_warpx
 
   test-hermite-poisson-1d:
+    needs: changes
+    if: needs.changes.outputs.run_all == 'true' || needs.changes.outputs.hermite_poisson == 'true'
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
@@ -306,6 +310,8 @@ jobs:
       run: uv run --locked pytest tests/test_hermite_poisson_1d
 
   test-hermite-legendre-1d:
+    needs: changes
+    if: needs.changes.outputs.run_all == 'true' || needs.changes.outputs.hermite_legendre == 'true'
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v7
