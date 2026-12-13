@@ -12,6 +12,7 @@ from uuid import uuid4
 
 TRACKER_URL = "https://tracker.ergodic.io"
 TOKEN_FILE_ENV = "ERGODIC_TRACKER_TOKEN_FILE"
+AUTH_MODE_ENV = "TRACKER_AUTH_MODE"
 TRACKING_BACKENDS = ("mlflow", "ergodic")
 _hosted_run = ContextVar("adept_hosted_run", default=None)
 
@@ -27,7 +28,7 @@ def select_tracking(explicit, cfg, *, existing_run=False, restartable=False):
         if backend == "ergodic":
             raise ValueError("Ergodic tracking currently supports fresh, non-restartable ADEPT runs only")
         return "mlflow"
-    return backend or ("ergodic" if TOKEN_FILE_ENV in os.environ else "mlflow")
+    return backend or ("ergodic" if TOKEN_FILE_ENV in os.environ or AUTH_MODE_ENV in os.environ else "mlflow")
 
 
 def _read_token(path):
@@ -49,30 +50,49 @@ def _read_token(path):
 
 
 @contextmanager
-def hosted_run(cfg):
+def _tracker_client():
     token_file = os.environ.get(TOKEN_FILE_ENV)
-    if not token_file:
-        raise ValueError(f"Set {TOKEN_FILE_ENV} to a file containing your Ergodic Tracker token")
-    token = _read_token(token_file)
+    use_provider = token_file is None and AUTH_MODE_ENV in os.environ
+    if not token_file and not use_provider:
+        raise ValueError(
+            f"Configure {AUTH_MODE_ENV} or set {TOKEN_FILE_ENV} to a file containing your Ergodic Tracker token"
+        )
 
+    token = _read_token(token_file) if token_file is not None else None
     try:
         from ergodic_tracker import Client
     except ImportError:
         raise RuntimeError("Install the Ergodic Tracker SDK as described in the ADEPT README") from None
 
+    if use_provider:
+        try:
+            from ergodic_tracker import CredentialProvider
+        except ImportError:
+            raise RuntimeError("Upgrade the Ergodic Tracker SDK as described in the ADEPT README") from None
+        url = os.environ.get("ERGODIC_TRACKER_URL") or TRACKER_URL
+        with Client(url=url, credential_provider=CredentialProvider.from_env()) as client:
+            yield client
+        return
+
     try:
         with Client(url=TRACKER_URL, token=token) as client:
-            experiment = client.experiment(cfg["mlflow"]["experiment"])
-            with client.run(experiment["id"], cfg["mlflow"]["run"]) as run:
-                context = _hosted_run.set(run)
-                try:
-                    yield run
-                finally:
-                    _hosted_run.reset(context)
+            yield client
     except Exception as exc:
-        if token in "".join(format_exception(exc)):
+        if token and token in "".join(format_exception(exc)):
             raise RuntimeError("Authenticated Ergodic Tracker request failed") from None
         raise
+
+
+@contextmanager
+def hosted_run(cfg):
+    with _tracker_client() as client:
+        experiment = client.experiment(cfg["mlflow"]["experiment"])
+        with client.run(experiment["id"], cfg["mlflow"]["run"]) as run:
+            context = _hosted_run.set(run)
+            try:
+                yield run
+            finally:
+                _hosted_run.reset(context)
 
 
 def log_run_metrics(metrics):
