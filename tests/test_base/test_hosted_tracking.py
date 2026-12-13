@@ -1,3 +1,4 @@
+import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -120,33 +121,25 @@ def test_hosted_run_tracks_setup_and_solve_without_mlflow(token_file, monkeypatc
 def test_command_resumes_mlflow_run_without_replacing_setup(tmp_path, monkeypatch):
     import yaml
 
-    from run import main
-
     uri = f"sqlite:///{tmp_path}/mlflow.db"
     monkeypatch.setenv("MLFLOW_TRACKING_URI", uri)
     monkeypatch.setenv("ERGODIC_TRACKER_TOKEN_FILE", str(tmp_path / "unused-token"))
-    previous_uri = patched_mlflow.get_tracking_uri()
-    patched_mlflow.set_tracking_uri(uri)
-    try:
-        experiment_id = patched_mlflow.create_experiment("historical", (tmp_path / "artifacts").as_uri())
-        cfg = _tf1d_config()
-        original_config = tmp_path / "config.yaml"
-        original_config.write_text("# keep historical bytes\n" + yaml.safe_dump(cfg))
-        with patched_mlflow.start_run(experiment_id=experiment_id) as run:
-            run_id = run.info.run_id
-            patched_mlflow.log_artifact(str(original_config))
-            patched_mlflow.log_param("solver", "historical-parameter")
+    client = patched_mlflow.tracking.MlflowClient(tracking_uri=uri)
+    experiment_id = client.create_experiment("historical", (tmp_path / "artifacts").as_uri())
+    original_config = tmp_path / "config.yaml"
+    original_config.write_text("# keep historical bytes\n" + yaml.safe_dump(_tf1d_config()))
+    run_id = client.create_run(experiment_id).info.run_id
+    client.log_artifact(run_id, str(original_config))
+    client.log_param(run_id, "solver", "historical-parameter")
+    client.set_terminated(run_id)
 
-        monkeypatch.setattr(sys, "argv", ["run.py", "--run_id", run_id])
-        main()
+    cli = Path(__file__).resolve().parents[2] / "run.py"
+    subprocess.run([sys.executable, str(cli), "--run_id", run_id], check=True)
 
-        client = patched_mlflow.tracking.MlflowClient()
-        assert [entry.info.run_id for entry in client.search_runs([experiment_id])] == [run_id]
-        resumed = client.get_run(run_id)
-        assert resumed.info.status == "FINISHED"
-        assert resumed.data.params["solver"] == "historical-parameter"
-        assert "run_time" in resumed.data.metrics
-        download = patched_mlflow.artifacts.download_artifacts(run_id=run_id, artifact_path="config.yaml")
-        assert Path(download).read_bytes() == original_config.read_bytes()
-    finally:
-        patched_mlflow.set_tracking_uri(previous_uri)
+    assert [entry.info.run_id for entry in client.search_runs([experiment_id])] == [run_id]
+    resumed = client.get_run(run_id)
+    assert resumed.info.status == "FINISHED"
+    assert resumed.data.params["solver"] == "historical-parameter"
+    assert "run_time" in resumed.data.metrics
+    download = client.download_artifacts(run_id, "config.yaml")
+    assert Path(download).read_bytes() == original_config.read_bytes()
