@@ -14,7 +14,7 @@ from adept._vlasov1d.simulation import Vlasov1DSimulation
 from adept._vlasov1d.storage import store_fields
 from adept._vlasov1d2v.storage import store_f
 
-from .. import patched_mlflow as mlflow
+from .._run_tracking import log_run_metrics
 
 
 def perp_grid(nvperp: int, vperp_max: float) -> tuple[np.ndarray, float, np.ndarray]:
@@ -195,6 +195,6 @@ def post_process(result: Solution, cfg: dict, td: str, args: dict):
         plt.savefig(os.path.join(species_dist_dir, "phase_space.png"), bbox_inches="tight")
         plt.close()
 
-    mlflow.log_metrics({"postprocess_time_min": round((time() - t0) / 60, 3)})
+    log_run_metrics({"postprocess_time_min": round((time() - t0) / 60, 3)})
 
     return {"fields": fields_result, "dists": f_result, "scalars": scalars_xr}

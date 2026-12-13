@@ -1,0 +1,113 @@
+"""Host-side tracking for the ADEPT simulation command."""
+
+import os
+import re
+import stat
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from pathlib import Path
+from traceback import format_exception
+from uuid import uuid4
+
+TRACKER_URL = "https://tracker.ergodic.io"
+TOKEN_FILE_ENV = "ERGODIC_TRACKER_TOKEN_FILE"
+TRACKING_BACKENDS = ("mlflow", "ergodic")
+_hosted_run = ContextVar("adept_hosted_run", default=None)
+
+
+def select_tracking(explicit, cfg, *, existing_run=False, restartable=False):
+    """Choose a backend before opening either tracking service."""
+    backend = explicit
+    if backend is None and not existing_run:
+        backend = cfg.get("tracking")
+    if backend is not None and backend not in TRACKING_BACKENDS:
+        raise ValueError(f"tracking must be one of {', '.join(TRACKING_BACKENDS)}")
+    if existing_run or restartable:
+        if backend == "ergodic":
+            raise ValueError("Ergodic tracking currently supports fresh, non-restartable ADEPT runs only")
+        return "mlflow"
+    return backend or ("ergodic" if TOKEN_FILE_ENV in os.environ else "mlflow")
+
+
+def _read_token(path):
+    limit = 64 * 1024
+    try:
+        fd = os.open(os.path.expanduser(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as token_file:
+            info = os.fstat(token_file.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.geteuid():
+                raise ValueError(f"{TOKEN_FILE_ENV} must be a private regular file owned by this user")
+            data = token_file.read(limit + 1)
+    except OSError:
+        raise ValueError(f"Cannot open {TOKEN_FILE_ENV}") from None
+
+    token = data.rstrip(b"\r\n")
+    if len(data) > limit or not re.fullmatch(rb"[a-zA-Z0-9._~+/-]+=*", token):
+        raise ValueError(f"{TOKEN_FILE_ENV} must contain a single bearer token")
+    return token.decode("ascii")
+
+
+@contextmanager
+def hosted_run(cfg):
+    token_file = os.environ.get(TOKEN_FILE_ENV)
+    if not token_file:
+        raise ValueError(f"Set {TOKEN_FILE_ENV} to a file containing your Ergodic Tracker token")
+    token = _read_token(token_file)
+
+    try:
+        from ergodic_tracker import Client
+    except ImportError:
+        raise RuntimeError("Install the Ergodic Tracker SDK as described in the ADEPT README") from None
+
+    try:
+        with Client(url=TRACKER_URL, token=token) as client:
+            experiment = client.experiment(cfg["mlflow"]["experiment"])
+            with client.run(experiment["id"], cfg["mlflow"]["run"]) as run:
+                context = _hosted_run.set(run)
+                try:
+                    yield run
+                finally:
+                    _hosted_run.reset(context)
+    except Exception as exc:
+        if token in "".join(format_exception(exc)):
+            raise RuntimeError("Authenticated Ergodic Tracker request failed") from None
+        raise
+
+
+def log_run_metrics(metrics):
+    run = _hosted_run.get()
+    if run is None:
+        from . import patched_mlflow as mlflow
+
+        mlflow.log_metrics(metrics)
+    elif metrics:
+        timestamp = time.time_ns() // 1_000_000
+        run.append(
+            events=[
+                {"id": uuid4().hex, "key": key, "value": float(value), "step": 0, "timestamp": timestamp}
+                for key, value in metrics.items()
+            ]
+        )
+
+
+def log_run_params(cfg):
+    run = _hosted_run.get()
+    if run is None:
+        from .utils import log_params
+
+        log_params(cfg)
+    else:
+        from .utils import flatten_dict
+
+        run.append(params={key: str(value) for key, value in flatten_dict(cfg).items()})
+
+
+def log_run_artifacts(directory):
+    run = _hosted_run.get()
+    if run is None:
+        from .utils import robust_log_artifacts
+
+        robust_log_artifacts(directory)
+    elif any(Path(directory).iterdir()):
+        run.log_directory(directory, direct=True)

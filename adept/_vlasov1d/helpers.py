@@ -177,7 +177,7 @@ def post_process(result: Solution, cfg: dict, td: str, args: dict):
     """Write binary output and diagnostic plots from a completed Vlasov-1D solve."""
     from matplotlib import pyplot as plt
 
-    from adept import patched_mlflow as mlflow
+    from adept._run_tracking import log_run_metrics
 
     t0 = time()
 
@@ -382,6 +382,6 @@ def post_process(result: Solution, cfg: dict, td: str, args: dict):
         plt.savefig(os.path.join(species_dist_dir, "phase_space.png"), bbox_inches="tight")
         plt.close()
 
-    mlflow.log_metrics({"postprocess_time_min": round((time() - t0) / 60, 3)})
+    log_run_metrics({"postprocess_time_min": round((time() - t0) / 60, 3)})
 
     return {"fields": fields_result, "dists": f_result, "scalars": scalars_xr}

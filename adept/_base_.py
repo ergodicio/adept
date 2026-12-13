@@ -16,7 +16,7 @@ from jax import numpy as jnp
 
 from . import patched_mlflow as mlflow
 from ._jax_helpers import get_envelope as _get_envelope
-from .utils import robust_log_artifacts
+from ._run_tracking import log_run_artifacts, log_run_metrics, log_run_params
 
 
 def get_envelope(p_wL, p_wR, p_L, p_R, ax):
@@ -229,7 +229,7 @@ class ergoExo:
         self.execution_backend = "legacy"
         self.compatibility_fallback_reason = "setup has not completed"
 
-    def setup(self, cfg: dict, adept_module: ADEPTModule = None) -> dict[str, Module]:
+    def setup(self, cfg: dict, adept_module: ADEPTModule = None, *, record_setup: bool = True) -> dict[str, Module]:
         """
         This function sets up the differentiable simulation by getting the chosen solver and setting it up
         At this point in time, the setup includes
@@ -245,6 +245,7 @@ class ergoExo:
 
         Args:
             cfg: The configuration dictionary
+            record_setup: Keep existing setup artifacts and parameters when resuming if False.
 
         Returns:
             A dictionary of trainable modules (``Dict[str, eqx.Module]``)
@@ -258,13 +259,17 @@ class ergoExo:
         cfg = deepcopy(cfg)
 
         with tempfile.TemporaryDirectory(dir=self.base_tempdir) as td:
-            if self.mlflow_run_id is None:
+            if not record_setup:
+                if self.mlflow_run_id is None:
+                    raise ValueError("record_setup=False requires an existing MLflow run ID")
+                modules = self._setup_(cfg, td, adept_module, log=False)
+            elif self.mlflow_run_id is None:
                 mlflow.set_experiment(cfg["mlflow"]["experiment"])
                 with mlflow.start_run(
                     run_name=cfg["mlflow"]["run"], nested=self.mlflow_nested, parent_run_id=self.parent_run_id
                 ) as mlflow_run:
                     modules = self._setup_(cfg, td, adept_module)
-                    robust_log_artifacts(td)  # logs the temporary directory to mlflow
+                    log_run_artifacts(td)
                 self.mlflow_run_id = mlflow_run.info.run_id
 
             else:
@@ -274,7 +279,7 @@ class ergoExo:
                     # with tempfile.TemporaryDirectory(dir=self.base_tempdir) as temp_path:
                     # cfg = get_cfg(artifact_uri=mlflow_run.info.artifact_uri, temp_path=temp_path)
                     modules = self._setup_(cfg, td, adept_module)
-                    robust_log_artifacts(td)  # logs the temporary directory to mlflow
+                    log_run_artifacts(td)
 
         self.cfg = cfg
 
@@ -365,7 +370,6 @@ class ergoExo:
 
     def _setup_(self, cfg: dict, td: str, adept_module: ADEPTModule = None, log: bool = True) -> dict[str, Module]:
         from adept._compat import LegacyPreparedExecution
-        from adept.utils import log_params
 
         # Snapshot the config as provided, before the module mutates it in
         # place (e.g. the OSIRIS module injects the parsed deck). config.yaml
@@ -400,7 +404,7 @@ class ergoExo:
         self.adept_module.get_derived_quantities()  # gets the derived quantities
 
         if log:
-            log_params(self.adept_module.cfg)  # logs the parameters to mlflow
+            log_run_params(self.adept_module.cfg)
             with open(os.path.join(td, "derived_config.yaml"), "w") as fi:
                 yaml.dump(self.adept_module.cfg, fi)
 
@@ -476,24 +480,38 @@ class ergoExo:
 
         assert self.ran_setup, "You must run self.setup() before running the simulation"
 
-        with mlflow.start_run(
-            run_id=self.mlflow_run_id, nested=self.mlflow_nested, log_system_metrics=True
-        ) as mlflow_run:
-            t0 = time.time()
-            run_output = self._execute_simulation(modules, args)
-            mlflow.log_metrics({"run_time": round(time.time() - t0, 4)})  # logs the run time to mlflow
-
-            t0 = time.time()
-            with tempfile.TemporaryDirectory(dir=self.base_tempdir) as td:
-                post_processing_output = self.adept_module.post_process(run_output, td)
-                if export:
-                    robust_log_artifacts(td)  # logs the temporary directory to mlflow
-
-                if "metrics" in post_processing_output:
-                    mlflow.log_metrics(post_processing_output["metrics"])
-            mlflow.log_metrics({"postprocess_time": round(time.time() - t0, 4)})
-
+        with mlflow.start_run(run_id=self.mlflow_run_id, nested=self.mlflow_nested, log_system_metrics=True):
+            run_output, post_processing_output = self._run_forward(modules, args, export)
         return run_output, post_processing_output, self.mlflow_run_id
+
+    def _run_forward(self, modules, args, export):
+        started = time.time()
+        run_output = self._execute_simulation(modules, args)
+        log_run_metrics({"run_time": round(time.time() - started, 4)})
+
+        started = time.time()
+        with tempfile.TemporaryDirectory(dir=self.base_tempdir) as td:
+            post_processing_output = self.adept_module.post_process(run_output, td)
+            if export:
+                log_run_artifacts(td)
+            if "metrics" in post_processing_output:
+                log_run_metrics(post_processing_output["metrics"])
+        log_run_metrics({"postprocess_time": round(time.time() - started, 4)})
+        return run_output, post_processing_output
+
+    def _run_hosted(self, cfg: dict) -> str:
+        """Track CLI setup and the forward solve as one hosted run."""
+        from ._run_tracking import hosted_run
+
+        cfg = deepcopy(cfg)
+        with hosted_run(cfg) as run:
+            print(f"Ergodic Tracker run ID: {run.id}", flush=True)
+            with tempfile.TemporaryDirectory(dir=self.base_tempdir) as td:
+                modules = self._setup_(cfg, td)
+                log_run_artifacts(td)
+            self.cfg = cfg
+            self._run_forward(modules, args=None, export=True)
+        return run.id
 
     def val_and_grad(
         self, modules: dict | None = None, args: dict | None = None, export=True
@@ -536,7 +554,7 @@ class ergoExo:
             with tempfile.TemporaryDirectory(dir=self.base_tempdir) as td:
                 post_processing_output = self.adept_module.post_process(run_output, td)
                 if export:
-                    robust_log_artifacts(td)  # logs the temporary directory to mlflow
+                    log_run_artifacts(td)  # logs the temporary directory to mlflow
                 if "metrics" in post_processing_output:
                     mlflow.log_metrics(post_processing_output["metrics"])
             mlflow.log_metrics({"postprocess_time": round(time.time() - t0, 4)})
