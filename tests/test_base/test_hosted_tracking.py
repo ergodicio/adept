@@ -21,8 +21,12 @@ def token_file(tmp_path, monkeypatch):
 
 
 def test_backend_selection(monkeypatch):
+    monkeypatch.delenv("TRACKER_AUTH_MODE", raising=False)
     monkeypatch.delenv("ERGODIC_TRACKER_TOKEN_FILE", raising=False)
     assert select_tracking(None, {}) == "mlflow"
+    monkeypatch.setenv("TRACKER_AUTH_MODE", "aws")
+    assert select_tracking(None, {}) == "ergodic"
+    monkeypatch.delenv("TRACKER_AUTH_MODE")
     monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.invalid")
     monkeypatch.setenv("ERGODIC_TRACKER_TOKEN_FILE", "")
     assert select_tracking(None, {}) == "ergodic"
@@ -150,9 +154,7 @@ def test_cli_passes_provider_through_open_run(tmp_path, monkeypatch):
     import run
 
     checkout = tmp_path / "deck"
-    checkout.with_suffix(".yaml").write_text(
-        "solver: envelope-2d\nmlflow: {experiment: provider-test, run: refresh}\n"
-    )
+    checkout.with_suffix(".yaml").write_text("solver: envelope-2d\nmlflow: {experiment: provider-test, run: refresh}\n")
     monkeypatch.setenv("TRACKER_AUTH_MODE", "aws")
     monkeypatch.delenv("ERGODIC_TRACKER_TOKEN_FILE", raising=False)
     monkeypatch.delenv("MLFLOW_RUN_ID", raising=False)
