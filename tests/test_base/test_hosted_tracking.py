@@ -21,8 +21,12 @@ def token_file(tmp_path, monkeypatch):
 
 
 def test_backend_selection(monkeypatch):
+    monkeypatch.delenv("TRACKER_AUTH_MODE", raising=False)
     monkeypatch.delenv("ERGODIC_TRACKER_TOKEN_FILE", raising=False)
     assert select_tracking(None, {}) == "mlflow"
+    monkeypatch.setenv("TRACKER_AUTH_MODE", "aws")
+    assert select_tracking(None, {}) == "ergodic"
+    monkeypatch.delenv("TRACKER_AUTH_MODE")
     monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://mlflow.invalid")
     monkeypatch.setenv("ERGODIC_TRACKER_TOKEN_FILE", "")
     assert select_tracking(None, {}) == "ergodic"
@@ -123,7 +127,8 @@ def test_command_resumes_mlflow_run_without_replacing_setup(tmp_path, monkeypatc
 
     uri = f"sqlite:///{tmp_path}/mlflow.db"
     monkeypatch.setenv("MLFLOW_TRACKING_URI", uri)
-    monkeypatch.setenv("ERGODIC_TRACKER_TOKEN_FILE", str(tmp_path / "unused-token"))
+    monkeypatch.setenv("TRACKER_AUTH_MODE", "aws")
+    monkeypatch.delenv("ERGODIC_TRACKER_TOKEN_FILE", raising=False)
     client = patched_mlflow.tracking.MlflowClient(tracking_uri=uri)
     experiment_id = client.create_experiment("historical", (tmp_path / "artifacts").as_uri())
     original_config = tmp_path / "config.yaml"
@@ -143,3 +148,50 @@ def test_command_resumes_mlflow_run_without_replacing_setup(tmp_path, monkeypatc
     assert "run_time" in resumed.data.metrics
     download = client.download_artifacts(run_id, "config.yaml")
     assert Path(download).read_bytes() == original_config.read_bytes()
+
+
+def test_cli_passes_provider_through_open_run(tmp_path, monkeypatch):
+    import run
+
+    checkout = tmp_path / "deck"
+    checkout.with_suffix(".yaml").write_text("solver: envelope-2d\nmlflow: {experiment: provider-test, run: refresh}\n")
+    monkeypatch.setenv("TRACKER_AUTH_MODE", "aws")
+    monkeypatch.delenv("ERGODIC_TRACKER_TOKEN_FILE", raising=False)
+    monkeypatch.delenv("MLFLOW_RUN_ID", raising=False)
+    monkeypatch.setenv("ERGODIC_TRACKER_URL", "https://tracker.example.test")
+    monkeypatch.setattr(sys, "argv", ["run.py", "--cfg", str(checkout)])
+
+    class Provider:
+        token = "initial"
+
+    provider = Provider()
+    seen = []
+
+    @contextmanager
+    def tracker_client(*, url, credential_provider):
+        assert url == "https://tracker.example.test"
+        assert credential_provider is provider
+        yield SimpleNamespace(
+            experiment=lambda _: {"id": "experiment"},
+            run=tracker_run,
+        )
+
+    @contextmanager
+    def tracker_run(experiment, name):
+        assert (experiment, name) == ("experiment", "refresh")
+        yield SimpleNamespace(append=lambda: seen.append(provider.token))
+
+    def simulate(_self, cfg):
+        with hosted_run(cfg) as active:
+            active.append()
+            provider.token = "refreshed"
+            active.append()
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ergodic_tracker",
+        SimpleNamespace(Client=tracker_client, CredentialProvider=SimpleNamespace(from_env=lambda: provider)),
+    )
+    monkeypatch.setattr(ergoExo, "_run_hosted", simulate)
+    run.main()
+    assert seen == ["initial", "refreshed"]
