@@ -248,7 +248,7 @@ def post_process(result: Solution, cfg: dict, td: str, args: dict) -> dict:
     the top of ``plots/fields/``. Scalars split similarly between
     ``plots/scalars/<species>/`` and ``plots/scalars/``.
     """
-    from .. import patched_mlflow as mlflow
+    from .._run_tracking import log_run_metrics
 
     t0 = time()
 
@@ -373,5 +373,5 @@ def post_process(result: Solution, cfg: dict, td: str, args: dict) -> dict:
                 fig.savefig(os.path.join(sub_dir, f"phase_t={ts[it]:.3f}.png"), bbox_inches="tight")
                 plt.close(fig)
 
-    mlflow.log_metrics({"postprocess_time_min": round((time() - t0) / 60, 3)})
+    log_run_metrics({"postprocess_time_min": round((time() - t0) / 60, 3)})
     return {"fields": fields_out, "scalars": scalars_xr}

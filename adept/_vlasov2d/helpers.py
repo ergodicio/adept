@@ -14,7 +14,7 @@ from adept._vlasov2d.distributed import create_distribution_sharding, make_shard
 from adept._vlasov2d.simulation import Vlasov2DSimulation
 from adept._vlasov2d.storage import store_f, store_fields
 
-from .. import patched_mlflow as mlflow
+from .._run_tracking import log_run_metrics
 
 
 def _gamma_ratio_alpha(m: float) -> float:
@@ -296,5 +296,5 @@ def post_process(result: Solution, cfg: dict, td: str, args: dict):
 
     f_result = store_f(cfg, result.ts, td, result.ys)
 
-    mlflow.log_metrics({"postprocess_time_min": round((time() - t0) / 60, 3)})
+    log_run_metrics({"postprocess_time_min": round((time() - t0) / 60, 3)})
     return {"fields": fields_result, "dists": f_result, "scalars": scalars_xr}

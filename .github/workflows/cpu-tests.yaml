@@ -62,6 +62,7 @@ jobs:
             - 'adept/__init__.py'
             - 'adept/_base_.py'
             - 'adept/_compat.py'
+            - 'adept/_run_tracking.py'
             - 'adept/utils.py'
             - 'adept/functions.py'
             - 'adept/electrostatic.py'

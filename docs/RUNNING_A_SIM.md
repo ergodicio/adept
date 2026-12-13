@@ -6,6 +6,8 @@ To run a single simulation,
 uv run run.py --cfg path_to_my_config
 ```
 
+See the [tracking setup](../README.md#usage) for hosted credentials, backend selection, and historical MLflow runs.
+
 ## Module-Specific Configuration Reference
 
 The new [FARSIGHT-1D solver](source/solvers/farsight1d/overview.md) uses the explicit
