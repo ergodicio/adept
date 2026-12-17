@@ -34,7 +34,7 @@ def test_hfhi(tmp_path):
     np.testing.assert_allclose(series["t (ps)"], np.arange(9) * 0.0005)
     assert data.e1_y.dtype == np.complex128
     assert data.e1_y.dims == ("t (ps)", "x (um)", "y (um)")
-    fields = np.stack([data[f"e1_{axis}"] for axis in "xy"], axis=-1)
+    fields = np.stack([data[f"e1_{axis}"] for axis in "xyz"], axis=-1)
     np.testing.assert_array_equal(fields, result["fields"])
     assert plot_hfhi(data, spectral, series, tmp_path / "rebuilt") == pytest.approx(report["metrics"])
     np.testing.assert_allclose(np.diff(data["background_density"], axis=0), 0.125 / 2400)

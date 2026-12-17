@@ -17,6 +17,7 @@ grid:
   tmax: 4ps
   light_substeps: 2
   low_pass_filter: 0.8
+  dealias: rectangular
 hfhi:
   f_number: 5
   central_density_nc: 0.241

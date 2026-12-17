@@ -3,10 +3,11 @@
 from pathlib import Path
 
 import jax
-import mlflow
 import numpy as np
 import xarray as xr
 from matplotlib.figure import Figure
+
+from adept._run_tracking import log_run_metrics
 
 from .core.combined import longitudinal_transverse
 
@@ -18,6 +19,8 @@ COLUMNS = (
     "em_fraction",
     "comparison_fraction",
     "ky_rms_rad_um",
+    "zero_mode_fraction",
+    "em_fraction_nonzero",
     "overlap",
     "shift_rad_ps",
 )
@@ -53,7 +56,7 @@ def report(cfg, pump, output, td):
     x, y = np.asarray(g["x"]) - g["xmax"] / 2, np.asarray(g["y"])
     times = np.arange(len(fields)) * g["dt"] * cfg["save"]["field_steps"]
     space = xr.Dataset(
-        {f"e1_{axis}": ((T, X, Y), fields[..., i]) for i, axis in enumerate("xy")},
+        {f"e1_{axis}": ((T, X, Y), fields[..., i]) for i, axis in enumerate("xyz")},
         coords={T: times, X: x, Y: y},
         attrs=attrs,
     )
@@ -67,7 +70,7 @@ def report(cfg, pump, output, td):
         coords={KX: np.fft.fftshift(kx), KY: np.fft.fftshift(ky)}, attrs={**attrs, "time_ps": float(times[-1])}
     )
     for name, part in zip(("longitudinal", "transverse"), parts, strict=True):
-        part = np.stack(part, axis=-1)
+        part = np.asarray(part)
         filtered = np.fft.ifft2(part * mask[..., None], axes=(0, 1))
         space[f"final_{name}_power"] = ((X, Y), np.sum(abs(filtered) ** 2, axis=-1))
         spectral[name] = ((KX, KY), np.fft.fftshift(np.sum(abs(part) ** 2, axis=-1)))
@@ -76,13 +79,12 @@ def report(cfg, pump, output, td):
     for filename, ds in (("series", series), ("fields", space), ("k-fields", spectral)):
         ds.to_netcdf(binary / f"{filename}.xr", engine="h5netcdf", invalid_netcdf=ds is space)
     metrics = plot_hfhi(space, spectral, series, path / "plots")
-    if mlflow.active_run() is not None:
-        for i, row in enumerate(history):
-            mlflow.log_metrics(
-                {"trace_" + k: float(v) for k, v in zip(COLUMNS, row, strict=True) if np.isfinite(v)}
-                | {"time_ps": float(t[i])},
-                step=i * cfg["save"]["diagnostic_steps"],
-            )
+    for i, row in enumerate(history):
+        log_run_metrics(
+            {"trace_" + k: float(v) for k, v in zip(COLUMNS, row, strict=True) if np.isfinite(v)}
+            | {"time_ps": float(t[i])},
+            step=i * cfg["save"]["diagnostic_steps"],
+        )
     return {"x": space, "k": spectral, "series": series, "metrics": metrics}
 
 
@@ -92,7 +94,7 @@ def plot_hfhi(space: xr.Dataset, spectral: xr.Dataset, series: xr.Dataset, path:
     h = series.attrs
     t = series[T].values
     late = series.sel({T: slice(h["fit_start_ps"], None)})
-    metrics = {key: float(series[key][-1]) for key in COLUMNS[:5]}
+    metrics = {key: float(series[key][-1]) for key in COLUMNS[:-2]}
     for label in ("band", "center"):
         slope, err = growth(late[T].values, late[f"{label}_amplitude"].values)
         metrics[f"{label}_growth_per_ps"] = slope
@@ -121,6 +123,7 @@ def plot_hfhi(space: xr.Dataset, spectral: xr.Dataset, series: xr.Dataset, path:
     )
     for data, key in ((series.em_fraction, "cutoff_rad_um"), (series.comparison_fraction, "comparison_rad_um")):
         (100 * data).plot.line(ax=axes[1], label=f"|k| < {h[key]:g} rad/µm")
+    (100 * series.em_fraction_nonzero).plot.line(ax=axes[1], linestyle="--", label="Primary band excluding k = 0")
     axes[1].set_ylabel("Transverse power (%)")
     axes[1].legend()
     axes[1].set_title(

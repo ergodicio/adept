@@ -95,17 +95,26 @@ def hosted_run(cfg):
                 _hosted_run.reset(context)
 
 
-def log_run_metrics(metrics):
+def log_run_metrics(metrics, *, step=None):
     run = _hosted_run.get()
     if run is None:
         from . import patched_mlflow as mlflow
 
-        mlflow.log_metrics(metrics)
+        if step is None:
+            mlflow.log_metrics(metrics)
+        elif mlflow.active_run() is not None:
+            mlflow.log_metrics(metrics, step=step)
     elif metrics:
         timestamp = time.time_ns() // 1_000_000
         run.append(
             events=[
-                {"id": uuid4().hex, "key": key, "value": float(value), "step": 0, "timestamp": timestamp}
+                {
+                    "id": uuid4().hex,
+                    "key": key,
+                    "value": float(value),
+                    "step": step if step is not None else 0,
+                    "timestamp": timestamp,
+                }
                 for key, value in metrics.items()
             ]
         )

@@ -95,7 +95,7 @@ class SingleSpeckleHFHI(BaseLPSE2D):
             np.maximum(0, (abs(x) - g["xmax"] / 2 + ax) / ax) ** 3 + np.maximum(0, (abs(y) - g["ymax"] + ay) / ay) ** 3
         )
         g["background_density"] = jnp.asarray(density)
-        g["absorbing_boundaries"] = jnp.asarray(np.exp(-g["dt"] * h["absorber_rate_per_ps"] * cap))
+        g["combined_absorbing_boundaries"] = jnp.asarray(np.exp(-g["dt"] * h["absorber_rate_per_ps"] * cap))
         wavelength = Quantity(u["laser_wavelength"]).to_value("um")
         carrier = u["derived"]["E0_source"] * np.exp(1j * 2 * np.pi / wavelength * np.sqrt(1 - n) * x)
         self.pump_y = (
@@ -108,7 +108,7 @@ class SingleSpeckleHFHI(BaseLPSE2D):
     def init_state_and_args(self):
         def ey(a):
             zero = jnp.zeros_like(a)
-            return jnp.stack([zero, a], axis=-1).astype(jnp.complex128)
+            return jnp.stack([zero, a, zero], axis=-1).astype(jnp.complex128)
 
         self.state = ey(self.seed_y)
         self.pump = ey(self.pump_y)
@@ -130,12 +130,11 @@ class SingleSpeckleHFHI(BaseLPSE2D):
 
         def measure(field):
             longitudinal, transverse = longitudinal_transverse(field, s.kx, s.ky, s.one_over_k_sq)
-            longitudinal = jnp.stack(longitudinal, axis=-1)
-            transverse = jnp.stack(transverse, axis=-1)
             spectrum = longitudinal + transverse
             p = jnp.sum(abs(spectrum) ** 2, axis=-1)
             q = jnp.sum(abs(transverse) ** 2, axis=-1)
             power = jnp.sum(p * band)
+            nonzero = band & (s.k_sq > 0)
             filtered = spectrum * band[..., None]
             local = jnp.linalg.norm(jnp.fft.ifft2(filtered, axes=(0, 1))[center])
             return filtered, jnp.array(
@@ -145,6 +144,8 @@ class SingleSpeckleHFHI(BaseLPSE2D):
                     jnp.sum(q * band) / power,
                     jnp.sum(q * other) / jnp.sum(p * other),
                     jnp.sqrt(jnp.sum(p * band * s.ky[None, :] ** 2) / power),
+                    p[0, 0] / power,
+                    jnp.sum(q * nonzero) / jnp.sum(p * nonzero),
                 ]
             )
 
