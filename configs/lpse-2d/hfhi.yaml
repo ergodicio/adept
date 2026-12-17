@@ -1,0 +1,37 @@
+solver: lpse-2d-hfhi
+mlflow: {experiment: RES-245, run: single-speckle-f5}
+units:
+  atomic number: 40
+  envelope density: 0.25
+  ionization state: 6
+  laser intensity: 3e14W/cm^2
+  laser_wavelength: 351nm
+  reference electron temperature: 4000eV
+  reference ion temperature: 1000eV
+grid:
+  xmax: 32um
+  ymin: -12um
+  ymax: 12um
+  dx: 0.125um
+  dt: 0.5fs
+  tmax: 4ps
+  light_substeps: 2
+  low_pass_filter: 0.8
+  dealias: rectangular
+hfhi:
+  f_number: 5
+  central_density_nc: 0.241
+  scale_length_um: 600
+  seed_sigma_um: 2
+  seed_x_um: 0
+  seed_y_um: 0
+  pump_half_length_um: 14
+  absorber_x_um: 6
+  absorber_y_um: 4
+  absorber_rate_per_ps: 80
+  cutoff_rad_um: 5
+  comparison_rad_um: 3
+  fit_start_ps: 3
+save:
+  diagnostic_steps: 20
+  field_steps: 500
