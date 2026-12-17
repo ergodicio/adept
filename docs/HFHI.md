@@ -4,7 +4,11 @@ Run `uv run run.py --cfg configs/lpse-2d/hfhi` from the ADEPT root.
 For the second RES-245 reference, copy the YAML, set `hfhi.f_number` to 12
 and give `mlflow.run` a distinct name. Use a double-precision JAX backend.
 The `lpse-2d-hfhi` entry point is a specialized BaseLPSE2D module using
-the two-component spectral CombinedSolver on main (2e48e10). It removes the zero mode during propagation, unlike the earlier three-component reference at 02df382.
+the three-component spectral CombinedSolver from #378 (49fa34b).
+It preserves the spatially uniform component during propagation. Its
+physical field still oscillates at the envelope carrier. The older
+two-component port (2e48e10) filtered it out at every light substep.
+The reference deck explicitly selects rectangular dealiasing.
 
 ## Physical convention
 
@@ -26,20 +30,23 @@ with separate x and y widths measured inward from the box edges.
 
 ## Reading a run
 
-Open the MLflow run's Metrics tab for trace_ series indexed by solver step.
+Read the `trace_*` metrics by solver step in MLflow or Ergodic Tracker.
 These are logged during postprocessing. Use Artifacts for physical time axes.
 
 - plots/history.png and binary/series.xr show the unnormalized Fourier norm in the
   primary disk, its inverse-transform amplitude at the center grid cell,
   transverse power fractions in both disks, RMS ky and adjacent-sample
   phase diagnostics. The first overlap and shift are undefined. The zero
-  mode counts as transverse under the solver projector.
+  mode counts as transverse under the solver projector. That assignment
+  is conventional because the direction of k is undefined at zero.
+  `zero_mode_fraction` is its share of primary-band power.
+  `em_fraction_nonzero` omits it from both sums after evolution.
 - plots/localization.png shows the imposed intensity shape and final band-limited
   daughter powers. The daughters share one normalization. Final centroid
   and standard deviation metrics use these powers as weights.
-- plots/spectrum.png and binary/k-fields.xr show the final two components on a common dB scale with both
-  cutoff circles. Check for weight near a cutoff before interpreting a change.
-- binary/fields.xr retains complex128 e1_x and e1_y on t (ps), x (um)
+- plots/spectrum.png and binary/k-fields.xr show the final longitudinal and
+  transverse powers. The plot uses a common dB scale with both cutoff circles. Check for weight near a cutoff before interpreting a change.
+- binary/fields.xr retains complex128 e1_x, e1_y and e1_z on t (ps), x (um)
   and y (um), static e0_y and background_density, and the final band-limited
   power maps. The carrier_rad_ps attribute gives the envelope frequency.
   Use the complex data for cross-run overlaps after matching grids, bands
@@ -69,6 +76,29 @@ The shift is −arg〈E(t),E(t+Δt)〉/Δt in the primary disk, wrapped at ±π/
 Shorten diagnostic_steps to check aliasing. High temporal overlap alone
 cannot establish mode continuity across f numbers. The reference saves
 diagnostics every 10 fs and full fields every 250 fs. Field storage scales
-as 32 × nx × ny × (1 + steps/field_steps) bytes in device memory before export.
+as 48 × nx × ny × (1 + steps/field_steps) bytes in device memory before export.
 Both cadences must divide the run, and field_steps must be a multiple of
 diagnostic_steps. Recheck them when changing dt or duration.
+
+
+## Reference checks
+
+Run `python -m pytest tests/test_lpse2d_cpp/test_hfhi.py` for the driven
+NumPy comparison, independent curl diagnostic and output round trip.
+The prescribed Ey pump and seed stay in plane, so E1z should remain zero.
+The independent step test also initializes a nonzero E1z.
+
+For each f number, start from the reference YAML and change only the
+setting in one row at a time. Keep the pump and seed fixed in physical
+units when enlarging the domain.
+
+| Check | Override |
+| --- | --- |
+| Transverse domain | `grid.ymin: -16um`, `grid.ymax: 16um` |
+| Mesh | `grid.dx: 0.1um` |
+| Light step | `grid.light_substeps: 4` |
+| Absorption | `hfhi.absorber_rate_per_ps: 120` |
+| Seed | `hfhi.seed_y_um: 1` |
+
+Compare both EM definitions, growth at the center and in the band, and
+late-window drift. A single refinement estimates sensitivity only.
