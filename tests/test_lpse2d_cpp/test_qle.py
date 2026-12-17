@@ -498,3 +498,36 @@ def test_qle_rate_is_saved_on_an_interpolated_save_grid(tmp_path):
     m_save = np.round(np.fft.fftfreq(nx_save) * nx_save).astype(int)
     want = gamma[m_save % nx][:, [0]]
     np.testing.assert_array_equal(np.asarray(kfields["gamma_L"].values)[0], np.fft.fftshift(want, axes=(0, 1)))
+
+
+def test_implicit_oblique_diffusion_residual_and_adjoint():
+    import jax
+
+    from adept._lpse2d_cpp.core.qle import QuasilinearEvolution
+
+    cfg = _cfg("1.6um", nv=41, solver="implicit")
+    qle = QuasilinearEvolution(cfg)
+    line, _, _, _ = _line(cfg, 0.2, 1e-11)
+    phi = jnp.roll(line, 6, axis=1)
+    tensor = qle.diffusion_tensor(phi, qle.coupling(qle.f0))
+    assert jnp.max(jnp.abs(tensor[..., 2])) > 0
+    dt = 4 * qle.dv**2 / jnp.max(tensor)
+
+    # Independent probes exercise the transpose even when the Maxwellian is nearly flat.
+    rng = np.random.default_rng(378)
+    rhs, direction, probe = jnp.asarray(rng.normal(size=(3, *qle.f0.shape)))
+
+    @jax.jit
+    def solve(f):
+        return qle._implicit_step(f, tensor, dt)
+
+    result = solve(rhs)
+    residual = result - dt * qle._flux_increment(result, tensor) - rhs
+    assert jnp.linalg.norm(residual) < 1e-9 * jnp.linalg.norm(rhs)
+
+    def objective(a):
+        return jnp.sum(probe * solve(rhs + a * direction))
+
+    h = 1e-3
+    fd = (objective(h) - objective(-h)) / (2 * h)
+    assert float(jax.grad(objective)(0.0)) == pytest.approx(float(fd), rel=1e-6)

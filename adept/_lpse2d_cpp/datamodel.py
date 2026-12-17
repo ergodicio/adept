@@ -444,7 +444,7 @@ class QLEModel(BaseModel):
     max_subcycles: int = Field(default=20000, ge=1)  # explicit sub-steps beyond which the step goes implicit
     multiplier: float = 1.0  # qle.coefficientMultiplier
     # explicit (LPSE's sub-cycled update, implicit beyond max_subcycles) or implicit (backward
-    # Euler by CG every update; LPSE qle.solver = implicit is its theta-scheme ADI)
+    # Euler by CG in 1-D or BiCGSTAB in 2-D every update; LPSE qle.solver = implicit is its theta-scheme ADI)
     solver: Literal["explicit", "implicit"] = "explicit"
     cg_iterations: int = Field(default=500, ge=1)
 

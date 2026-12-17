@@ -342,7 +342,7 @@ class QuasilinearEvolution:
         # LPSE sub-cycles to the diffusion limit however many steps that takes ([qle:N]); the
         # trip count is data-dependent. Beyond max_subcycles -- the saturated TPD / SRS spectrum
         # on a coarse velocity grid (test_029 at 1.85 ps needed more than 20000) -- the step is
-        # taken implicitly instead (backward Euler, CG)
+        # taken implicitly instead (backward Euler)
         n_sub = jnp.clip(n_needed, 1, self.max_subcycles).astype(jnp.int32)
         dt_sub = dt / n_sub
 
@@ -377,15 +377,16 @@ class QuasilinearEvolution:
 
     def _implicit_step(self, f: Array, tensor: Array, dt: float) -> Array:
         """Backward Euler ``(1 - dt L) f_new = f`` with ``L`` the conservative flux operator
-        (symmetric, negative semi-definite: ``1 - dt L`` is SPD), solved matrix-free by
-        conjugate gradients. Unconditionally stable, density-exact (``L`` conserves the sum);
-        first order in ``dt`` (theta = 1; LPSE's implicit ADI scheme defaults to theta = 0.5 in 2-D, 0.67 in 3-D)."""
-        from jax.scipy.sparse.linalg import cg
+        solved matrix-free. The 1-D operator is symmetric. In 2-D the separate face averages
+        of C_xy and the transverse derivative break symmetry, so the adjoint must solve
+        the transposed system."""
+        from jax.scipy.sparse.linalg import bicgstab, cg
 
         def operator(x):
             return x - dt * self._flux_increment(x, tensor)
 
-        f_new, _ = cg(operator, f, x0=f, tol=1e-10, atol=0.0, maxiter=self.cg_iterations)
+        solve = bicgstab if self.is_2d else cg
+        f_new, _ = solve(operator, f, x0=f, tol=1e-10, atol=0.0, maxiter=self.cg_iterations)
         return f_new
 
     # ------------------------------------------------------------ Landau rate --
