@@ -201,21 +201,37 @@ def test_light_dt_bound_uses_the_largest_eigenvalue_of_the_fd_operator(order, n_
     assert lam_max >= bound * (1 - rtol)
 
 
-def test_s_polarised_light_takes_the_two_dimensional_dt_limit():
+@pytest.mark.parametrize("field", ["E0", "E1"])
+def test_out_of_plane_light_takes_the_two_dimensional_dt_limit(field):
     """With E_z excited the Laplacian's 8/h^2 (2nd order) sets the limit, with in-plane light only the
     curl curl's 4/h^2 (LPSE is_pPolarizedIn2D): about 2.1x the sub-steps at this dx and density."""
     from adept._lpse2d_cpp.helpers import get_derived_quantities, get_solver_quantities, write_units
 
     subs = {}
-    for pol in ("p", "s"):
+    for case in ("p", "s", "initial_z", "initial_z_zero", "initial_z_with_in_plane_substeps"):
         cfg = _pump_cfg(2)
         cfg["grid"]["ymax"], cfg["grid"]["ymin"] = "1um", "-1um"
         cfg["grid"]["dt"] = "2fs"
-        cfg["drivers"]["E0"]["polarization"] = pol
+        cfg["drivers"]["E0"]["polarization"] = "s" if case == "s" else "p"
+        cfg["terms"]["epw"]["source"]["srs"] = field == "E1"
+        if case.startswith("initial_z"):
+            cfg["initial_perturbation"] = {
+                "field": field,
+                "component": "z",
+                "wavelength": "0.2um",
+                "amplitude": 0.0 if case == "initial_z_zero" else 1e-5,
+            }
         write_units(cfg)
-        cfg = get_derived_quantities(cfg)
-        subs[pol] = get_solver_quantities(cfg)["light_substeps"]
+        if case == "initial_z_with_in_plane_substeps":
+            cfg["grid"]["light_substeps"] = subs["p"]
+            with pytest.raises(ValueError, match="exceeds the dynamic-light stability limit"):
+                get_derived_quantities(cfg)
+        else:
+            cfg = get_derived_quantities(cfg)
+            subs[case] = get_solver_quantities(cfg)["light_substeps"]
     assert subs["s"] >= 1.8 * subs["p"]
+    assert subs["initial_z"] == subs["s"]
+    assert subs["initial_z_zero"] == subs["p"]
 
 
 def test_injector_source_mask_covers_the_stencil_rows():

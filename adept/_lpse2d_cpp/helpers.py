@@ -696,8 +696,8 @@ def get_derived_quantities(cfg: dict) -> dict:
         #     dt <= 4 w / max(|D_max|, |c^2 K_max - D_min|)
         # -- LPSE's Tcritical (LightSolver.cpp:2746) with its empirical stencil factors replaced by
         # the exact K_max. E_z sees the full 2-D Laplacian; with E_z never excited (every pump beam
-        # and the seed p-polarised, no E_z injector file: LPSE's is_pPolarizedIn2D) only the
-        # in-plane curl curl, about half as large.
+        # and the injector seed p-polarised, no E_z injector file or initial perturbation),
+        # only the in-plane curl curl applies, about half as large.
         if cfg["density"]["basis"] == "uniform":
             n_endpoints = [float(cfg["density"].get("val", 1.0))]
         else:
@@ -709,8 +709,18 @@ def get_derived_quantities(cfg: dict) -> dict:
         ]
         if "E1" in drivers:
             polarizations.append(drivers["E1"].get("polarization", "p"))
-        out_of_plane = any(np.sin(_polarization_rad(p)) != 0.0 for p in polarizations) or (
-            "z" in (e0_cfg.get("injector_file") or {}).get("files", {})
+        perturbation = cfg.get("initial_perturbation") or {}
+        seeded_field = perturbation.get("field")
+        seeds_evolved_light = (seeded_field == "E0" and pump_depletion) or (
+            seeded_field == "E1" and (srs_on or epw_solver == "combined")
+        )
+        seeds_z = (
+            seeds_evolved_light and perturbation.get("component") == "z" and perturbation.get("amplitude", 1.0) != 0
+        )
+        out_of_plane = (
+            seeds_z
+            or any(np.sin(_polarization_rad(p)) != 0.0 for p in polarizations)
+            or "z" in (e0_cfg.get("injector_file") or {}).get("files", {})
         )
         from adept._lpse2d_cpp.core.stencils import curl_curl_max_eigenvalue
 
