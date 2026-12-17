@@ -105,19 +105,30 @@ def log_run_metrics(metrics, *, step=None):
         elif mlflow.active_run() is not None:
             mlflow.log_metrics(metrics, step=step)
     elif metrics:
+        _append_history(run, [(step if step is not None else 0, metrics)])
+
+
+def log_metric_history(samples):
+    """Send stepped traces in bounded requests while retaining each sample's simulation step."""
+    run = _hosted_run.get()
+    if run is None:
+        for step, metrics in samples:
+            log_run_metrics(metrics, step=step)
+        return
+    _append_history(run, samples)
+
+
+def _append_history(run, samples):
+    events = []
+    for step, metrics in samples:
         timestamp = time.time_ns() // 1_000_000
-        run.append(
-            events=[
-                {
-                    "id": uuid4().hex,
-                    "key": key,
-                    "value": float(value),
-                    "step": step if step is not None else 0,
-                    "timestamp": timestamp,
-                }
-                for key, value in metrics.items()
-            ]
-        )
+        for key, value in metrics.items():
+            events.append({"id": uuid4().hex, "key": key, "value": float(value), "step": step, "timestamp": timestamp})
+            if len(events) == 500:
+                run.append(events=events)
+                events = []
+    if events:
+        run.append(events=events)
 
 
 def log_run_params(cfg):

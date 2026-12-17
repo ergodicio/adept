@@ -48,3 +48,31 @@ def test_fetch_stages_a_complete_case(tmp_path):
     assert run.download_artifact.call_count == len(INPUTS) + 1
     with pytest.raises(ValueError, match="Different run"):
         fetch(client, tmp_path, "f3", "other")
+
+
+def test_density_scan_keeps_optics_fixed():
+    from benchmarks.hfhi.density import ENDPOINTS, density_case
+
+    assert sum(map(len, ENDPOINTS.values())) == 6
+    for length in ENDPOINTS:
+        name, cfg = density_case(length, 8)
+        expected = cases()["xi1row1"]
+        expected["mlflow"]["run"] = name
+        expected["hfhi"]["scale_length_um"] = length
+        assert cfg == expected
+
+
+def test_tracker_trace_batches_keep_all_steps():
+    from adept._run_tracking import _hosted_run, log_metric_history
+
+    run = Mock()
+    token = _hosted_run.set(run)
+    try:
+        log_metric_history((i * 20, {"time_ps": i / 100, "trace_em_fraction": i / 400}) for i in range(401))
+    finally:
+        _hosted_run.reset(token)
+    batches = [call.kwargs["events"] for call in run.append.call_args_list]
+    assert [len(b) for b in batches] == [500, 302]
+    trace = [e for b in batches for e in b if e["key"] == "trace_em_fraction"]
+    assert [e["step"] for e in trace] == list(range(0, 8001, 20))
+    assert trace[-1]["value"] == 1

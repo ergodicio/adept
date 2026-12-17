@@ -7,7 +7,7 @@ import numpy as np
 import xarray as xr
 from matplotlib.figure import Figure
 
-from adept._run_tracking import log_run_metrics
+from adept._run_tracking import log_metric_history
 
 from .core.combined import longitudinal_transverse
 
@@ -79,12 +79,14 @@ def report(cfg, pump, output, td):
     for filename, ds in (("series", series), ("fields", space), ("k-fields", spectral)):
         ds.to_netcdf(binary / f"{filename}.xr", engine="h5netcdf", invalid_netcdf=ds is space)
     metrics = plot_hfhi(space, spectral, series, path / "plots")
-    for i, row in enumerate(history):
-        log_run_metrics(
+    log_metric_history(
+        (
+            i * cfg["save"]["diagnostic_steps"],
             {"trace_" + k: float(v) for k, v in zip(COLUMNS, row, strict=True) if np.isfinite(v)}
             | {"time_ps": float(t[i])},
-            step=i * cfg["save"]["diagnostic_steps"],
         )
+        for i, row in enumerate(history)
+    )
     return {"x": space, "k": spectral, "series": series, "metrics": metrics}
 
 

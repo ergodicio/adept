@@ -176,3 +176,21 @@ Between f/8 and f/8.5 the transverse fraction rises from 48.834% to 51.006%
 with overlap 0.999282. Linear interpolation places equal power near f/8.27.
 The data support a continuous dominant pattern at the sampled widths.
 A narrow avoided crossing remains possible.
+
+## Independent scale-length scan
+
+Section 4 of RES-245 holds the reference optics fixed and varies the density
+scale length and f-number independently. The following two commands start
+the six initial endpoint solves. Each case goes directly to Tracker under
+`Ln{length}-f{f}-box{size}`. Repeating a command reuses completed run IDs
+in its output directory. Use a fresh output directory to rerun a case.
+
+```sh
+python -m benchmarks.hfhi.density 300
+python -m benchmarks.hfhi.density 1200
+```
+
+Reuse xi1row1 and f85 from the published scan at 600 µm. Pass `--f` followed
+by one or more f-numbers for bracket refinements and `--box 48` for domain
+checks. Verify growth, localization, complex overlap and convergence of the
+interpolated transverse wavenumber before proceeding to 450 and 900 µm.
