@@ -9,7 +9,16 @@ from jax import numpy as jnp
 
 
 def _make_cfg(
-    *, solver="spectral", landau=0.0, collisions=0.0, dt="2fs", stride=1, flow=None, grid_extra=None, **iaw_extra
+    *,
+    solver="spectral",
+    landau=0.0,
+    collisions=0.0,
+    dt="2fs",
+    stride=1,
+    flow=None,
+    epw_max_wavenumber=None,
+    grid_extra=None,
+    **iaw_extra,
 ):
     from adept._lpse2d_cpp.helpers import (
         get_density_profile,
@@ -39,6 +48,8 @@ def _make_cfg(
     cfg["terms"]["epw"]["boundary"] = {"x": "periodic", "y": "periodic"}
     cfg["terms"]["epw"]["source"] = {"noise": False, "tpd": False, "srs": False}
     cfg["terms"]["epw"]["density_gradient"] = False
+    if epw_max_wavenumber is not None:
+        cfg["terms"]["epw"]["max_wavenumber"] = epw_max_wavenumber
     cfg["terms"]["iaw"] = {
         "active": True,
         "solver": solver,
@@ -224,6 +235,8 @@ def test_iaw_stride_advances_every_nth_epw_step():
     step = SplitStep(cfg)
     assert step.iaw.stride == 3 and step.iaw.dt == pytest.approx(3.0 * cfg["grid"]["dt"])
     k, state = _single_mode_state(cfg, 4)
+    # with stride > 1 the module's state carries the IAW step's start density (LPSE Nelf_old)
+    state["iaw_density_old"] = state["iaw_density"]
     packed = {key: value.view(jnp.float64) for key, value in state.items()}
     dt = cfg["grid"]["dt"]
     same = step(jnp.asarray(dt), dict(packed), {"drivers": {}})
@@ -235,6 +248,29 @@ def test_iaw_stride_advances_every_nth_epw_step():
     assert change > 1e-4  # cs k dt_iaw ~ 1: the mode has rotated appreciably
     with pytest.raises(ValueError, match="stride"):
         _make_cfg(solver="explicit", stride=2)
+
+
+def test_iaw_band_has_its_own_cap():
+    """Inventory A25: LPSE caps the IAW band with iaw.maxWavenumber (IawSolver.cpp:232-234,
+    maxNelfWavenumber), not lw.maxWavenumber: an EPW cap leaves the IAW band at the anti-aliased band,
+    an IAW cap removes exactly the modes with |k| >= max_wavenumber k0 (exact mask comparison)."""
+    from adept._lpse2d_cpp.core.iaw import IonAcousticWave
+
+    base = _make_cfg()
+    k0 = base["units"]["derived"]["w0"] / base["units"]["derived"]["c"]
+    kx, ky = np.asarray(base["grid"]["kx"])[:, None], np.asarray(base["grid"]["ky"])[None, :]
+    k_mag = np.sqrt(kx**2 + ky**2)
+    band = np.asarray(IonAcousticWave(base).filter)
+    capped_epw = _make_cfg(epw_max_wavenumber=0.5)
+    assert np.any(
+        np.asarray(capped_epw["grid"]["low_pass_filter_grid"]) != np.asarray(base["grid"]["low_pass_filter_grid"])
+    )
+    np.testing.assert_array_equal(np.asarray(IonAcousticWave(capped_epw).filter), band)
+    capped_iaw = _make_cfg(max_wavenumber=0.5)
+    np.testing.assert_array_equal(np.asarray(IonAcousticWave(capped_iaw).filter), band * (k_mag < 0.5 * k0))
+    np.testing.assert_array_equal(
+        np.asarray(capped_iaw["grid"]["low_pass_filter_grid"]), np.asarray(base["grid"]["low_pass_filter_grid"])
+    )
 
 
 def test_iaw_stride_applies_the_absorber_over_the_whole_iaw_step():
@@ -274,3 +310,51 @@ def test_iaw_stride_applies_the_absorber_over_the_whole_iaw_step():
     w_one = np.asarray(_run(one, dict(state), 24)["iaw_velocity_divergence"])
     w_two = np.asarray(_run(two, dict(state), 12)["iaw_velocity_divergence"])
     np.testing.assert_allclose(w_two, w_one, rtol=0, atol=1e-2 * amplitude)
+
+
+@pytest.mark.parametrize("solver", ["spectral", "explicit"])
+def test_iaw_noise_lives_on_lpse_disc_and_zeroes_div_v_outside(solver):
+    """Review 2026-11-16 B12: LPSE's IawSolver::addNoise, called by the spectral and fd paths alike, kicks
+    div v on the disc |k| < (1 - antiAliasing.range) pi / h, k != 0 (IawSolver.cpp:2570-2582) and zeroes div v
+    outside it (:2606); Nelf is left alone. adept kicked the whole retained rectangle, 4/pi = 1.27x the
+    modes with dx = dy. Exact mode sets (no tolerance): after one step from a state holding one disc mode and
+    one corner mode (inside the rectangle, outside the disc) in both n and w, the kick covers exactly LPSE's
+    disc, the corner's w is zero and its n is not."""
+    from adept._lpse2d_cpp.core.iaw import IonAcousticWave
+
+    aa = 1.0 / 3.0
+    cfg = _make_cfg(
+        solver=solver,
+        dt="0.2fs",
+        landau=0.1,
+        collisions=0.02,
+        noise=True,
+        noise_amplitude=1.0e-6,
+        noise_seed=3,
+        grid_extra={"ymax": "1.6um", "ymin": "-1.6um", "low_pass_filter": 1.0 - aa, "dealias": "rectangular"},
+    )
+    grid = cfg["grid"]
+    nx, ny = grid["nx"], grid["ny"]
+    assert ny > 1 and grid["dy"] == pytest.approx(grid["dx"], rel=1e-12)
+    kx, ky = np.asarray(grid["kx"]), np.asarray(grid["ky"])
+    k = np.sqrt(kx[:, None] ** 2 + ky[None, :] ** 2)
+    rectangle = np.asarray(grid["low_pass_filter_grid"]) > 0.0
+    disc = (k < (1.0 - aa) * np.pi / grid["dx"]) & (k > 0.0)  # IawSolver.cpp:2570, h = Lx / (Nx - 1) = dx
+    corner = rectangle & ~disc & (k > 0.0)
+    assert corner.sum() > 0.2 * disc.sum()  # the rectangle's corners are a sizeable extra set
+    solver_ = IonAcousticWave(cfg)
+    np.testing.assert_array_equal(np.asarray(solver_.noise_kick) > 0.0, disc & rectangle)
+    # a state with one disc mode and one corner mode in both fields
+    i_disc = np.argwhere(disc & rectangle)[0]
+    i_corner = np.argwhere(corner)[0]
+    seed_k = np.zeros((nx, ny), dtype=complex)
+    seed_k[tuple(i_disc)] = seed_k[tuple(i_corner)] = 1.0e-3 * nx * ny
+    field = np.real(np.fft.ifft2(seed_k))
+    state = {**_zero_fields(cfg), "iaw_density": jnp.asarray(field), "iaw_velocity_divergence": jnp.asarray(field)}
+    out = solver_(state, 0.0)
+    w_k = np.fft.fft2(np.asarray(out["iaw_velocity_divergence"]))
+    n_k = np.fft.fft2(np.asarray(out["iaw_density"]))
+    assert np.abs(w_k[corner]).max() < 1e-12 * np.abs(seed_k).max()
+    assert np.abs(w_k[disc & rectangle]).min() > 0.0
+    if solver == "spectral":
+        assert np.abs(n_k[tuple(i_corner)]) > 0.5 * np.abs(seed_k[tuple(i_corner)]) / 2  # Nelf keeps its corner mode
