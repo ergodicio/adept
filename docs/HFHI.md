@@ -102,3 +102,77 @@ units when enlarging the domain.
 
 Compare both EM definitions, growth at the center and in the band, and
 late-window drift. A single refinement estimates sensitivity only.
+
+## Reproduce RES-245 from Tracker
+
+The [RES-245 experiment](https://tracker.ergodic.io/#experiment=99e7e6cc96aa9b400b370ee369dc64c6)
+holds the 33 CPU simulations and the [analysis run](https://tracker.ergodic.io/?run=3d07301f31a02d8bdc1e92323a0aea2a)
+with all four figures, six tables and the input IDs. Their original metric steps, timestamps, configs,
+plots and xarray NetCDF files were imported from MLflow. Tracker creation times
+reflect the import. See the source run ID and revision tags for provenance.
+The first 12 controls used 6414c2f and the rest used 2b34db4 with the same solver.
+The [run manifest](../benchmarks/hfhi/published.json) maps each case to a Tracker ID.
+
+Use the repository environment with the [Tracker SDK and authentication](../README.md)
+configured. From the repository root, these commands inspect the decks, reproduce
+the archived results without solving, and repeat the analysis offline.
+
+```sh
+python -m benchmarks.hfhi list --only matched
+python -m benchmarks.hfhi replay
+python -m benchmarks.hfhi analyze
+```
+
+Replay downloads only config.yaml, binary/series.xr and binary/fields.xr to a
+disposable cache under `workdir/hfhi` (allow 4 GB). For a single case use
+`python -m benchmarks.hfhi fetch --only f85`. A second fetch reuses complete
+cases with the same ID. Use a clean `--out` for a different scan.
+
+To launch fresh CPU solves with JAX float64 and log to Tracker, start with one
+case and resume the same scan with `all`. The second command runs the remaining
+cases, fetches the outputs, analyzes them and publishes a separate analysis run.
+Omit `--publish` to skip publishing the derived report. Each solve still uses
+Tracker. Preserve runs.json to replay that scan with `replay --manifest`.
+
+```sh
+python -m benchmarks.hfhi run --only f85 --out workdir/fresh
+python -m benchmarks.hfhi all --out workdir/fresh --publish
+```
+
+### Scan and analysis
+
+* `controls` varies one parameter at f/5 and f/12. `boxes` compares 32 × 40,
+  48 × 40 and 40 × 48 µm with 40 × 40 µm at each f-number. Interior overlaps
+  use the common central 20 × 20 µm after filtering each full box.
+* `matched` uses five (I₁₄, Lₙ in µm, Tₑ in keV, λ in nm) rows in
+  [cases.py](../benchmarks/hfhi/cases.py). At ξ = 1 and 0.7 set
+  f = 8ξ (I₁₄/3)^0.292 (Lₙ/600)^0.490 (Tₑ/4)^−0.835 (λ/351)^0.093.
+  Compare each row with (3, 600, 4, 351) at that ξ without refitting.
+* `modes` reuses four runs and adds f/3, f/8.5 and a +1 µm seed shift at
+  f/8.5. The overlap is |u†v|/(‖u‖‖v‖) of the two complex in-plane components
+  on a common Fourier grid. We allow an overall phase and retain relative
+  phases. Repeat with the origin omitted and with |k| < 3 rad/µm.
+* The curl diagnostic checks all 17 snapshots per case against the dense
+  series. In runs.csv, em, nz, zero and k3 are percentages at 4 ps. Spread is
+  the range of means over the final 0.5, 1 and 1.5 ps in percentage points.
+  Center and band are log-amplitude slopes over 3–4 ps in inverse ps.
+* modes.csv and overlaps.csv report the leading pattern. parity.csv splits
+  the shifted seed under y reflection with (Ex,Ey) → (−Ex,Ey). dmd.csv and
+  branch_overlaps.csv test dynamic mode decomposition ranks 2–5 over 1–4
+  and 2–4 ps. The secondary curve uses rank 5 over 2–4 ps ordered by final
+  amplitude. Its identification varies with fit settings. The 10 fs series
+  selects the dominant frequency alias. Secondary frequencies from 250 fs
+  fields remain ambiguous modulo 25.13 rad/ps.
+
+### Findings
+
+The largest outward change from 40 × 40 µm was 0.449 percentage points.
+The eight matched comparisons averaged 0.700 points in absolute value.
+The 3 keV case at ξ = 1 reached +1.981 points, close to the practical
+2-point tolerance. The plotted ±3 points represent an empirical allowance
+for a pair of runs, with no statistical confidence interpretation.
+
+Between f/8 and f/8.5 the transverse fraction rises from 48.834% to 51.006%
+with overlap 0.999282. Linear interpolation places equal power near f/8.27.
+The data support a continuous dominant pattern at the sampled widths.
+A narrow avoided crossing remains possible.
