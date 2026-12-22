@@ -94,6 +94,38 @@ def process(root, case, axes):
         fig.colorbar(im, ax=panel, label="log₁₀ relative power")
     fig.savefig(root / f"{case}-spectra.png", dpi=160)
     plt.close(fig)
+    return total, flux, t, amp, w, fem
+
+
+def compare_edges(root, results):
+    """Compare projected intensities in the region with exactly matched illumination."""
+    fig, axes = plt.subplots(2, 2, figsize=(12, 7), layout="constrained")
+    interior = []
+    for case, label, style in [("wide", "Periodic", "-"), ("absorb", "Taper + absorber", "--")]:
+        total, flux, t, amp, w, fem = results[case]
+        y = (np.arange(total.shape[1]) + 0.5) * 0.5 - 500
+        profile = total.sum(0)
+        interior.append(total[:, abs(y) < 400])
+        print(case, "peak y", y[profile.argmax()], "outer power fraction", profile[abs(y) >= 400].sum() / profile.sum())
+        axes[0, 0].semilogy(y, profile / profile.max(), style, label=label)
+        axes[0, 1].plot(t, np.log(amp / amp[0]), style, label=label)
+        axes[1, 0].semilogy(t, w, style, label=label)
+        axes[1, 1].plot(t, fem, style, label=label)
+    a, b = interior
+    print("Interior intensity cosine similarity", np.sum(a * b) / (np.linalg.norm(a) * np.linalg.norm(b)))
+    np.testing.assert_allclose(results["wide"][1][:, 800:7200], results["absorb"][1][:, 800:7200], atol=1e-12)
+    axes[0, 0].set(
+        xlabel="y (µm)", ylabel="Fraction of peak", ylim=(1e-10, 2), title="Final projected intensity integrated over x"
+    )
+    axes[0, 0].legend()
+    for ax, title in zip(
+        [axes[0, 1], axes[1, 0], axes[1, 1]],
+        ["ln (RMS field / initial)", "Participation width (µm)", "Low-k transverse fraction"],
+        strict=True,
+    ):
+        ax.set(xlabel="Time (ps)", title=title)
+    fig.savefig(root / "edges.png", dpi=160)
+    plt.close(fig)
 
 
 if __name__ == "__main__":
@@ -102,8 +134,9 @@ if __name__ == "__main__":
     cases = ["short", "long", "plane", "wide"]
     if (root / "absorb" / "fields.npz").exists():
         cases.append("absorb")
-    for case in cases:
-        process(root, case, axes.flat)
+    results = {case: process(root, case, axes.flat) for case in cases}
+    if "absorb" in results:
+        compare_edges(root, results)
     for ax, title in zip(
         axes.flat,
         [
