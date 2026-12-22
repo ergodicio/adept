@@ -34,6 +34,13 @@ class WideHFHI(SingleSpeckleHFHI):
         cap = np.maximum(0, 1 - dist / h["absorber_x_um"]) ** 3
         g["combined_absorbing_boundaries"] = jnp.asarray(np.exp(-g["dt"] * h["absorber_rate_per_ps"] * cap[:, None]))
 
+        if "dark_start_um" in h:
+            edge = h["dark_start_um"]
+            if not 0 < h["taper_start_um"] < edge < g["ymax"] or h["edge_rate_per_ps"] <= 0:
+                raise ValueError("Require a flat core, smooth taper and dark absorbing layer")
+            u = np.maximum(0, (abs(g["y"]) - edge) / (g["ymax"] - edge))
+            g["combined_absorbing_boundaries"] *= jnp.asarray(np.exp(-g["dt"] * h["edge_rate_per_ps"] * u**3))[None, :]
+
     def init_state_and_args(self):
         g, h, u = self.cfg["grid"], self.cfg["hfhi"], self.cfg["units"]
         nx, ny = g["nx"], g["ny"]
@@ -44,6 +51,13 @@ class WideHFHI(SingleSpeckleHFHI):
         e, b, loss = planar_pump(self.x, g["dy"], wl, -60, 0.205, 1 / (4 * h["scale_length_um"]), incident)
         self.flux = (e[..., 1] * b.conj()).real
         np.testing.assert_allclose(self.flux.mean(axis=1), 1, atol=1e-10, rtol=0)
+        if "dark_start_um" in h:
+            # Window after WKB propagation to preserve every interior speckle exactly.
+            start = h["taper_start_um"]
+            fraction = np.clip((abs(g["y"]) - start) / (h["dark_start_um"] - start), 0, 1)
+            envelope = 0.5 * (1 + np.cos(np.pi * fraction))
+            e *= envelope[None, :, None]
+            self.flux *= envelope[None, :] ** 2
         scale = u["derived"]["E0_source"]
         self.pump = jnp.asarray(np.pad(e, ((0, 0), (0, 0), (0, 1))) * scale)
         # Draw rows from the high-density end so the shorter run is an exact crop.

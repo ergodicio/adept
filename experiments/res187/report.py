@@ -99,7 +99,10 @@ def process(root, case, axes):
 if __name__ == "__main__":
     root = Path(sys.argv[1])
     fig, axes = plt.subplots(3, 2, figsize=(12, 9), layout="constrained", sharex=True)
-    for case in ["short", "long", "plane", "wide"]:
+    cases = ["short", "long", "plane", "wide"]
+    if (root / "absorb" / "fields.npz").exists():
+        cases.append("absorb")
+    for case in cases:
         process(root, case, axes.flat)
     for ax, title in zip(
         axes.flat,

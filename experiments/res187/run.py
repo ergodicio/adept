@@ -12,7 +12,7 @@ import yaml
 from adept import ergoExo
 from adept._lpse2d_cpp.modules.wide import WideHFHI
 
-CASES = {"long": (120, 200), "short": (80, 200), "wide": (120, 1000), "plane": (120, 1000)}
+CASES = {"long": (120, 200), "short": (80, 200), "wide": (120, 1000), "plane": (120, 1000), "absorb": (120, 1000)}
 
 
 def deck(case):
@@ -33,6 +33,8 @@ def deck(case):
     )
     for key in ("f_number", "seed_sigma_um", "seed_x_um", "seed_y_um", "pump_half_length_um", "absorber_y_um"):
         del cfg["hfhi"][key]
+    if case == "absorb":
+        cfg["hfhi"].update(taper_start_um=400, dark_start_um=450, edge_rate_per_ps=320)
     cfg["save"].update(diagnostic_steps=100, field_steps=200)
     return cfg
 
