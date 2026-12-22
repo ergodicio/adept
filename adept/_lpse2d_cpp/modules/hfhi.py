@@ -12,18 +12,17 @@ from .base import BaseLPSE2D
 class SingleSpeckleHFHI(BaseLPSE2D):
     """Linear, undamped TPD + SRS with an imposed monochromatic Ey pump."""
 
+    geometry_keys = ("f_number", "seed_sigma_um", "pump_half_length_um", "absorber_y_um")
+
     def __init__(self, cfg):
         super().__init__(cfg)
         h, g = cfg["hfhi"], cfg["grid"]
         if any(k in cfg for k in ("drivers", "terms", "density")) or cfg["units"]["envelope density"] != 0.25:
             raise ValueError("HFHI fixes the drivers, terms and density model at quarter-critical carrier")
         for key in (
-            "f_number",
+            *self.geometry_keys,
             "scale_length_um",
-            "seed_sigma_um",
-            "pump_half_length_um",
             "absorber_x_um",
-            "absorber_y_um",
             "cutoff_rad_um",
             "comparison_rad_um",
         ):
