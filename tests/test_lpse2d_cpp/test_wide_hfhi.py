@@ -48,3 +48,35 @@ def test_transverse_control(tmp_path):
     render(result, tmp_path / "plots", "absorb")
     assert len(list((tmp_path / "plots").glob("*.png"))) == 6
     assert (tmp_path / "plots" / "00-overview.png").read_bytes().startswith(b"\x89PNG")
+
+
+def test_tracker_only_driver(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from adept import _run_tracking
+    from experiments.res187 import run
+
+    client = Mock()
+    tracker = Mock(id="test-run")
+    client.experiment.return_value = {"id": "test-experiment"}
+    from contextlib import nullcontext
+
+    client.run.return_value = nullcontext(tracker)
+    monkeypatch.setattr(_run_tracking, "_tracker_client", lambda: nullcontext(client))
+    runner = Mock()
+    monkeypatch.setattr(run, "ergoExo", lambda: runner)
+    runner.adept_module.sample = 100
+    runner.adept_module.post_process.return_value = {"metrics": {"final_ps": 16}}
+    runner._execute_simulation.return_value = {"t": np.array([0.0, 16.0]), "steps": 32000, "stats": np.ones((2, 4))}
+
+    def save(result, out, case, attrs):
+        assert attrs["run_id"] == tracker.id
+        (out / "binary").mkdir()
+        (out / "binary" / "diagnostics.nc").write_bytes(b"fixture")
+
+    monkeypatch.setattr(run, "write_outputs", save)
+    tracker.get.return_value = {"artifacts": {"id": {"size": 8}, "binary/diagnostics.nc": {"size": 7}}}
+    run.run_case("wide", tmp_path, "fixture")
+    tracker.log_directory.assert_called_once_with(tmp_path, direct=True)
+    assert runner._setup_.call_args.args[0]["tracking"] == "ergodic"
+    assert (tmp_path / "done.json").is_file()

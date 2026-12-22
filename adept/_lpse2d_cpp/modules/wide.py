@@ -1,9 +1,7 @@
 """Static periodic illumination on the RES-187 ramp. Coordinates in microns."""
 
 import json
-import shutil
 import time
-from pathlib import Path
 
 import jax
 import jax.numpy as jnp
@@ -150,10 +148,6 @@ class WideHFHI(SingleSpeckleHFHI):
         }
 
     def post_process(self, run_output, td):
-        path = self.output / "fields.npz"
-        np.savez(path, **run_output)
-        for p in (path, self.output / "probe.json"):
-            shutil.copy2(p, Path(td) / p.name)
         t = run_output["t"]
         fit = t >= self.cfg["hfhi"]["fit_start_ps"]
         rate = np.polyfit(t[fit], np.log(run_output["stats"][fit, 0]), 1)[0]

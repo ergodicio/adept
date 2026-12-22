@@ -29,8 +29,9 @@ def movie(frames, dt, path):
 
 
 def process(root, case, axes):
-    with np.load(root / case / "fields.npz") as d:
-        return render(d, root / case / "plots", case, axes, make_movie=case == "wide")
+    from .outputs import read_case
+
+    return render(read_case(root / case), root / case / "plots", case, axes, make_movie=case == "wide")
 
 
 def render(d, out, case, axes=None, make_movie=False):
@@ -189,7 +190,7 @@ if __name__ == "__main__":
     root = Path(sys.argv[1])
     fig, axes = plt.subplots(3, 2, figsize=(12, 9), layout="constrained", sharex=True)
     cases = ["short", "long", "plane", "wide"]
-    if (root / "absorb" / "fields.npz").exists():
+    if (root / "absorb" / "fields.npz").exists() or (root / "absorb" / "binary" / "diagnostics.nc").exists():
         cases.append("absorb")
     results = {case: process(root, case, axes.flat) for case in cases}
     if "absorb" in results:
