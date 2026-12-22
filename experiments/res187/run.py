@@ -53,13 +53,18 @@ if __name__ == "__main__":
     runner.adept_module.output = out
     result, _, rid = runner(modules)
     client = mlflow.MlflowClient()
+    from .report import render
+
+    render(result, out / "plots", case)
+    client.log_artifacts(rid, str(out / "plots"))
     artifacts = {f.path: f.file_size for f in client.list_artifacts(rid)}
     required = ["config.yaml", "derived_config.yaml", "units.yaml", "array_config.pkl", "fields.npz", "probe.json"]
+    required.extend(p.name for p in (out / "plots").glob("*.png"))
     if client.get_run(rid).info.status != "FINISHED" or not all(artifacts.get(k) for k in required):
         raise RuntimeError(f"Check tracking artifacts: {artifacts}")
     receipt = {
         "run": rid,
-        "revision": os.environ["LUDWIG_REVISION"],
+        "revision": os.environ.get("LUDWIG_REVISION"),
         "steps": int(result["steps"]),
         "ps": float(result["t"][-1]),
         "bytes": artifacts["fields.npz"],
