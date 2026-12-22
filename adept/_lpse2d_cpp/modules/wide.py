@@ -68,8 +68,8 @@ class WideHFHI(SingleSpeckleHFHI):
 
         @jax.jit
         def measure(field):
-            l, t = longitudinal_transverse(field, s.kx, s.ky, s.one_over_k_sq)
-            p = jnp.sum(abs(l) ** 2 + abs(t) ** 2, axis=-1)
+            longitudinal, transverse = longitudinal_transverse(field, s.kx, s.ky, s.one_over_k_sq)
+            p = jnp.sum(abs(longitudinal) ** 2 + abs(transverse) ** 2, axis=-1)
             power = jnp.sum(abs(field) ** 2, axis=-1)
             profile = power.sum(0)
             width = g["dy"] * profile.sum() ** 2 / jnp.sum(profile**2)
@@ -88,7 +88,12 @@ class WideHFHI(SingleSpeckleHFHI):
                 a = jnp.sum(abs(jnp.fft.ifft2(fk, axes=(0, 1))) ** 2, axis=-1)
                 return (a.reshape(s.nx // 4, 4, s.ny // 4, 4).mean((1, 3)), jnp.sum(abs(fk) ** 2, axis=(0, 2)))
 
-            pairs = [component(t, low), component(l, low), component(l, ~low), component(t, ~low)]
+            pairs = [
+                component(transverse, low),
+                component(longitudinal, low),
+                component(longitudinal, ~low),
+                component(transverse, ~low),
+            ]
             return stats, jnp.stack([a for a, b in pairs]), jnp.stack([b for a, b in pairs])
 
         field = self.state
@@ -106,29 +111,29 @@ class WideHFHI(SingleSpeckleHFHI):
             if i % self.snapshot == 0:
                 frames.append(np.asarray(frame))
             if i == 2 * self.sample:
-                self.probe = dict(
-                    seconds=elapsed,
-                    steps=self.sample,
-                    device=str(jax.devices()[0]),
-                    memory=jax.devices()[0].memory_stats(),
-                    estimated_seconds=elapsed * self.steps / self.sample,
-                )
+                self.probe = {
+                    "seconds": elapsed,
+                    "steps": self.sample,
+                    "device": str(jax.devices()[0]),
+                    "memory": jax.devices()[0].memory_stats(),
+                    "estimated_seconds": elapsed * self.steps / self.sample,
+                }
                 print(self.probe, flush=True)
                 (self.output / "probe.json").write_text(json.dumps(self.probe))
             if i % (10 * self.sample) == 0:
                 print(i, rows[-1], flush=True)
-        return dict(
-            steps=i,
-            t=np.arange(len(rows)) * self.sample * s.dt,
-            stats=np.stack(rows),
-            frames=np.stack(frames),
-            ky_power=np.stack(spectra),
-            flux=self.flux,
-            x=self.x,
-            y=g["y"],
-            ky=g["ky"],
-            frame_dt=self.snapshot * s.dt,
-        )
+        return {
+            "steps": i,
+            "t": np.arange(len(rows)) * self.sample * s.dt,
+            "stats": np.stack(rows),
+            "frames": np.stack(frames),
+            "ky_power": np.stack(spectra),
+            "flux": self.flux,
+            "x": self.x,
+            "y": g["y"],
+            "ky": g["ky"],
+            "frame_dt": self.snapshot * s.dt,
+        }
 
     def post_process(self, run_output, td):
         path = self.output / "fields.npz"

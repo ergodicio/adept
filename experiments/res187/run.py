@@ -55,11 +55,11 @@ if __name__ == "__main__":
     required = ["config.yaml", "derived_config.yaml", "units.yaml", "array_config.pkl", "fields.npz", "probe.json"]
     if client.get_run(rid).info.status != "FINISHED" or not all(artifacts.get(k) for k in required):
         raise RuntimeError(f"Check tracking artifacts: {artifacts}")
-    receipt = dict(
-        run=rid,
-        revision=os.environ["LUDWIG_REVISION"],
-        steps=int(result["steps"]),
-        ps=float(result["t"][-1]),
-        bytes=artifacts["fields.npz"],
-    )
+    receipt = {
+        "run": rid,
+        "revision": os.environ["LUDWIG_REVISION"],
+        "steps": int(result["steps"]),
+        "ps": float(result["t"][-1]),
+        "bytes": artifacts["fields.npz"],
+    }
     (out / "done.json").write_text(json.dumps(receipt))
