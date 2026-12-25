@@ -1029,3 +1029,72 @@ def test_combined_absorption_follows_the_evolved_ion_density():
     np.testing.assert_allclose(ratio1, np.exp(-200.0 * dt * n_over_env**2 * ((1.0 + dn) ** 2 - 1.0)), rtol=1e-10)
     ratio0 = modulus_ratio(0, {"E0": plane, "E1": zero})
     np.testing.assert_allclose(ratio0, np.exp(-300.0 * dt * 0.15**2 * ((1.0 + dn) ** 2 - 1.0)), rtol=1e-10)
+
+
+@pytest.mark.parametrize("noise", [False, True])
+def test_prescribed_xy_matches_combined_and_adjoint(noise):
+    import jax
+
+    from adept._lpse2d_cpp.core.combined import CombinedSolver
+
+    raw = _combined_raw(raman_absorption=2.0)
+    raw["terms"]["epw"]["damping"]["landau"] = False
+    raw["terms"]["epw"]["boundary"]["x"] = "absorbing"
+    raw["terms"]["epw"]["source"].update(
+        tpd=True, srs=True, noise=noise, noise_model="flat", noise_seed=3, noise_amplitude=1.0
+    )
+    raw["grid"]["light_substeps"] = 2
+    cfg = _finish(raw)
+    s = CombinedSolver(cfg)
+    field = _random_transverse(cfg, 1) + _field_from_phi(_random_phi(cfg, 2), cfg)
+    pump = _random_transverse(cfg, 3) * 1e10
+
+    def rollout(scale, fast):
+        def laser(t):
+            return pump * scale * jnp.exp(5j * t)
+
+        if fast:
+            xy = jnp.moveaxis(field, -1, 0)
+            for i in range(s.n_sub):
+                t = s.dt + i * s.dt_l
+                xy = s.advance_xy_substep(t, xy, jnp.moveaxis(laser(t), -1, 0))
+            result = jnp.moveaxis(xy, 0, -1)
+        else:
+            result = s(s.dt, {"E0": pump, "E1": field}, {}, E0_fn=laser)[1]
+        return jnp.sum(abs(result) ** 2), result
+
+    run = jax.jit(jax.value_and_grad(rollout, has_aux=True), static_argnums=1)
+    (_, reference), grad = run(1.0, False)
+    (_, xy), xy_grad = run(1.0, True)
+    np.testing.assert_allclose(xy, reference, rtol=1e-11, atol=1e-12)
+    np.testing.assert_allclose(xy_grad, grad, rtol=1e-10, atol=1e-15)
+    if noise:
+        xy, laser = (jnp.moveaxis(x, -1, 0) for x in (field, pump))
+        gated = s.advance_xy_substep(s.dt, xy, laser, noise_stop_ps=s.dt)
+        s.noise_enabled = False
+        np.testing.assert_array_equal(gated, s.advance_xy_substep(s.dt, xy, laser))
+
+
+def test_prescribed_xy_rejects_incompatible_physics_and_shapes():
+    from adept._lpse2d_cpp.core.combined import CombinedSolver
+
+    s = CombinedSolver(_cfg())
+    xy = jnp.zeros((2, s.nx, s.ny), complex)
+    with pytest.raises(ValueError, match="shape"):
+        s.advance_xy_substep(0.0, xy, xy[:1])
+    s.landau_enabled = False
+    for key, value in (
+        ("sources_on", False),
+        ("pump_depletion", True),
+        ("seed_enabled", True),
+        ("landau_enabled", True),
+        ("evolved_landau", True),
+        ("pump_filter_enabled", True),
+        ("source_mask", xy[0].real),
+        ("source_mask1", xy[0].real),
+    ):
+        original = getattr(s, key)
+        setattr(s, key, value)
+        with pytest.raises(ValueError, match="XY requires"):
+            s.advance_xy_substep(0.0, xy, xy)
+        setattr(s, key, original)
