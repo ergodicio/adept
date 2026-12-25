@@ -203,7 +203,8 @@ class CombinedSolver(SmoothPumpInjector):
         self.rho_factor = 1.0 - self.w0 / self.wp0
         # k-filter on the pump entering the source (LPSE lw.kFilter, off by default there;
         # terms.epw.source.srs_k_filter / srs_k_filter_scale, see SpectralEPWSolver)
-        if bool(source_cfg.get("srs_k_filter", False)):
+        self.pump_filter_enabled = bool(source_cfg.get("srs_k_filter", False))
+        if self.pump_filter_enabled:
             n_min = float(np.min(np.asarray(self.background_density)))
             scale = float(source_cfg.get("srs_k_filter_scale", 1.2))
             max_k0_sq = scale**2 * (self.w0 / self.c) ** 2 * max(1.0 - n_min, 0.0)
@@ -319,17 +320,71 @@ class CombinedSolver(SmoothPumpInjector):
         exp_l = self.disp_L * jnp.exp(-gamma_landau * self.dt_l)
         return ifft2c(exp_l[..., None] * longitudinal_k + self.prop_T[..., None] * transverse_k)
 
-    def add_noise(self, t: float, E1: Array) -> Array:
+    def _noise_potential(self, t: float) -> Array:
         import jax
 
         step = jnp.round(t / self.dt_l).astype(int)
         key = jax.random.fold_in(self.noise_key, step)
         phases = 2.0 * np.pi * jax.random.uniform(key, (self.nx, self.ny))
-        phi_kick = self.noise_kick * jnp.exp(1j * phases)
+        return self.noise_kick * jnp.exp(1j * phases)
+
+    def add_noise(self, t: float, E1: Array) -> Array:
+        phi_kick = self._noise_potential(t)
         e_k = fft2c(E1)
         e_k = e_k.at[..., 0].add(-1j * self.kx[:, None] * phi_kick)
         e_k = e_k.at[..., 1].add(-1j * self.ky[None, :] * phi_kick)
         return ifft2c(e_k)
+
+    def advance_xy_substep(self, t: float, field: Array, pump: Array, *, noise_stop_ps=None) -> Array:
+        """One light substep for a prescribed in-plane pump and fixed background.
+
+        Both real-space envelopes have shape (2, nx, ny), with zero out-of-plane
+        component by construction. Pass the pump and time at the start of this
+        substep. There is no IAW input. Use __call__ for general combined runs.
+        An optional noise cutoff is exclusive, on the same clock as t.
+        """
+        if field.shape != (2, self.nx, self.ny) or pump.shape != field.shape:
+            raise ValueError("field and pump must both have shape (2, nx, ny)")
+        if (
+            not self.sources_on
+            or self.pump_depletion
+            or self.seed_enabled
+            or self.landau_enabled
+            or self.evolved_landau
+            or self.pump_filter_enabled
+            or self.source_mask is not None
+            or not isinstance(self.source_mask1, float)
+        ):
+            raise ValueError("XY requires unmasked combined sources, unfiltered prescribed pump, no seed or Landau")
+
+        kx, ky = self.kx[:, None], self.ky[None, :]
+        field = field * (self.detune * self.collisional)
+        spectrum = jnp.fft.fft2(field)
+        rho = jnp.fft.ifft2(1j * (kx * spectrum[0] + ky * spectrum[1]) * self.band)
+
+        # With no source window the gradient can stay in Fourier space. Transform
+        # both charge products and the scalar source together over the last two axes.
+        dot = pump[0] * field[0].conj() + pump[1] * field[1].conj()
+        fx, fy, scalar = jnp.fft.fft2(jnp.stack([pump[0] * rho.conj(), pump[1] * rho.conj(), dot]))
+        scalar = scalar * self.band
+        grad = jnp.stack([1j * kx * scalar, 1j * ky * scalar])
+        coeff = self.dt_l * self.source_coeff * jnp.exp(-1j * self.delta_w * t)
+        spectrum = spectrum + coeff * (grad + self.rho_factor * jnp.stack([fx, fy]))
+
+        projection = (kx * spectrum[0] + ky * spectrum[1]) * self.one_over_k_sq
+        longitudinal = jnp.stack([kx * projection, ky * projection])
+        spectrum = self.disp_L * longitudinal + self.prop_T * (spectrum - longitudinal)
+
+        # The native kick follows propagation and precedes the real-space absorber.
+        def kick(z):
+            phi = self._noise_potential(t)
+            return z + jnp.stack([-1j * kx * phi, -1j * ky * phi])
+
+        if self.noise_enabled:
+            spectrum = (
+                kick(spectrum) if noise_stop_ps is None else lax.cond(t < noise_stop_ps, kick, lambda z: z, spectrum)
+            )
+        return jnp.fft.ifft2(spectrum) * self.boundary
 
     # the pump's time factor (envelope, turn-on, pulse shape), as the light solvers
     pump_time_factor = CoupledLight.pump_time_factor
