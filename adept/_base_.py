@@ -322,6 +322,9 @@ class ergoExo:
         elif cfg["solver"] == "vlasov-2d":
             from adept.vlasov2d import BaseVlasov2D as this_module
 
+        elif cfg["solver"] == "lpse-2d-hfhi":
+            from adept._lpse2d_cpp.modules.hfhi import SingleSpeckleHFHI as this_module
+
         elif cfg["solver"] == "envelope-2d":
             from adept.lpse2d import BaseLPSE2D as this_module
 
