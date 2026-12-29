@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
 
 class NoiseModel(BaseModel):
@@ -579,10 +579,26 @@ class TermsModel(BaseModel):
     zero_mask: bool
 
 
+class IonSpecies(BaseModel):
+    """Single effective ion. LPSE decks may specify fractional charge and mass ratios."""
+
+    mass_number: float = Field(
+        gt=0, allow_inf_nan=False, strict=True, validation_alias=AliasChoices("mass number", "atomic number")
+    )
+    ionization_state: float = Field(gt=0, allow_inf_nan=False, strict=True, alias="ionization state")
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_mass_key(cls, values):
+        if isinstance(values, dict) and "mass number" in values and "atomic number" in values:
+            raise ValueError("Specify only one ion mass key: 'mass number' or legacy 'atomic number'")
+        return values
+
+
 class UnitsModel(BaseModel):
-    atomic_number: float
-    envelope_density: float
+    atomic_number: float = Field(validation_alias=AliasChoices("atomic_number", "mass_number"))
     ionization_state: float
+    envelope_density: float
     laser_intensity: str
     laser_wavelength: str
     reference_electron_temperature: str

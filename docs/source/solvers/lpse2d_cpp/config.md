@@ -35,7 +35,7 @@ Physical unit normalizations. Note: This module uses different unit keys than th
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `atomic number` | int | Atomic number of the ion species |
+| `mass number` | float | Ion mass ratio $A=m_i/m_p$. The legacy key `atomic number` remains supported. Specify exactly one. |
 | `envelope density` | float | Reference density as fraction of critical density |
 | `ionization state` | float | Ionization state Z (LPSE `physical.Z` is a float; the deck translator passes it unrounded) |
 | `laser intensity` | string | Laser intensity with unit, e.g., `"3.5e+14W/cm^2"` |
@@ -43,15 +43,22 @@ Physical unit normalizations. Note: This module uses different unit keys than th
 | `reference electron temperature` | string | Electron temperature with unit, e.g., `"2000.0eV"` |
 | `reference ion temperature` | string | Ion temperature with unit, e.g., `"1000eV"` |
 
-Example:
+For a single fully ionized carbon-12 species use $Z=6$ and $A=12$.
+The solver accepts positive finite values including fractional effective
+charges and masses from translated LPSE decks. Each deck selects its own
+species. At $T_e=4$ keV and $T_i=1$ keV, holding $Z=6$ and changing $A$
+from 40 to 12 raises the sound speed from 0.254 to 0.464 µm/ps.
+The ponderomotive acceleration scales as $Z/A$ at fixed fields.
+The [ion equations](overview.md#ion-acoustic-waves) describe the coupling.
+
 ```yaml
 units:
-  atomic number: 40
+  mass number: 12
   envelope density: 0.25
   ionization state: 6
   laser intensity: 1.5e+14W/cm^2
   laser_wavelength: 351nm
-  reference electron temperature: 2000.0eV
+  reference electron temperature: 4000eV
   reference ion temperature: 1000eV
 ```
 

@@ -1,3 +1,4 @@
+import jax
 import numpy as np
 from jax import Array, lax
 from jax import numpy as jnp
@@ -172,6 +173,67 @@ class SplitStep:
         old = jnp.where(m == 0, before, y["iaw_density_old"])
         y["iaw_density_old"] = old
         return y, (old, y["iaw_density"], m / n, (m + 1) / n)
+
+    def initial_prescribed_state(self, field: Array) -> dict[str, Array]:
+        """Unpacked complex E1 plus just the real ion fields needed across steps."""
+        from adept._lpse2d_cpp.core.iaw import initial_iaw_state
+
+        return {"E1": field, **{k: jnp.asarray(v) for k, v in initial_iaw_state(self.cfg).items()}}
+
+    def advance_prescribed(self, t, state, pump, *, xy=False, checkpoint_substeps=False, noise_stop_ps=None):
+        """One spectral combined step with an external pump(t), suitable for lax.scan.
+
+        Use initial_prescribed_state, not the packed module state. E1 and pump(t)
+        are (nx, ny, 3) in XYZ or (2, nx, ny) in XY. Ions see both fields at t.
+        Both layouts support a noise cutoff. XY can checkpoint each light substep.
+        """
+        if self.epw_solver != "combined" or self.light_solver != "spectral" or self.pump_depletion:
+            raise ValueError("advance_prescribed requires spectral combined fields with a prescribed pump")
+        solver = self.combined
+        if solver.seed_enabled or self.hpe is not None or self.qle is not None:
+            raise ValueError("use the full SplitStep for Raman injection, HPE or QLE")
+        if not xy and checkpoint_substeps:
+            raise ValueError("checkpoint_substeps requires XY")
+        field = state["E1"]
+        shape = (2, solver.nx, solver.ny) if xy else (solver.nx, solver.ny, 3)
+        if field.shape != shape:
+            raise ValueError(f"expected E1 shape {shape}")
+
+        density = Linear(None)
+        ions = {k: v for k, v in state.items() if k.startswith("iaw_")}
+        if self.iaw is not None:
+            # The combined envelope already includes the EPW. Only its full
+            # intensity enters the ion drive, with no separate potential.
+            incident = pump(t)
+            if incident.shape != shape:
+                raise ValueError(f"expected pump shape {shape}")
+            drive = dict(ions, E0=incident, E1=field, epw=None)
+            if xy:
+                drive.update(E0=jnp.moveaxis(incident, 0, -1), E1=jnp.moveaxis(field, 0, -1))
+            updated, ends = self.iaw_first(drive, t)
+            density = Linear(*ends, interpolate=self.interpolate_light)
+            ions = {k: updated[k] for k in ions}
+
+        if xy:
+
+            def substep(f, i):
+                ti = t + i * (self.dt / solver.n_sub)
+                return solver.advance_xy_substep(
+                    jnp.asarray(ti, f.real.dtype),
+                    f,
+                    pump(ti),
+                    iaw_density=density.substep(i, solver.n_sub),
+                    noise_stop_ps=noise_stop_ps,
+                )
+
+            if checkpoint_substeps:
+                substep = jax.checkpoint(substep, prevent_cse=False)
+            for i in range(solver.n_sub):
+                field = substep(field, i)
+        else:
+            y = {"E1": field, "E0": jnp.zeros_like(field), "iaw_density": density}
+            field = solver(t, y, {}, E0_fn=pump, noise_stop_ps=noise_stop_ps)[1]
+        return {**ions, "E1": field}
 
     def prescribed_pump(self, t, y, pump_args):
         """The prescribed (undepleted) pump ``E0`` at time ``t``."""

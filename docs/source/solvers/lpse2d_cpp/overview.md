@@ -133,7 +133,81 @@ box and receives the reciprocal TPD and/or SRS feedback described above.
 
 ### Ion-acoustic waves
 
-`terms.iaw.active: true` evolves the fractional ion-density perturbation and ion-velocity divergence using the MATLAB LPSE split step. The pressure contains acoustic restoring force plus ponderomotive drive from the EPW, pump, and Raman fields. The resulting density perturbation feeds back into the detuning of all three envelope equations. IAW boundary damping defaults to the EPW boundary configuration; collisional and Landau damping are independently configurable.
+Enable `terms.iaw.active` to evolve the local fractional density perturbation
+$\eta=\delta n/n_b$ and the ion velocity divergence $w=\nabla\cdot\mathbf u_i$.
+For the spectral combined solver with stationary background, no ion noise
+or collisions and temperatures in energy units,
+
+$$
+\begin{aligned}
+\partial_t\eta &= -w, \\
+\partial_t w &= -\nabla^2(c_s^2\eta+U)-2\widehat\gamma_i w, \\
+c_s^2 &= (ZT_e+3T_i)/(A m_p), \\
+U &= \frac{Ze^2}{4m_e A m_p}\left(
+\frac{|E_0|^2}{\omega_0^2}+\frac{|E_1|^2}{\omega_{p0}^2}\right).
+\end{aligned}
+$$
+
+Here $\widehat\gamma_i$ is the Fourier multiplier for ion Landau **amplitude**
+damping. The acoustic propagator integrates the homogeneous damped oscillator
+exactly in each mode. The subsequent kick adds $\Delta t_i k^2\widehat U$
+to $\widehat w$. Starting from rest, a drive maximum first produces outward
+flow and then a density depression. The combined envelope $E_1$ contains
+both Raman light and the EPW at the same carrier. Its squared magnitude
+retains their local interference. A separate EPW drive would count that
+energy twice.
+
+#### Prescribed-pump HFHI
+
+The general module and prescribed-pump scans share the ion step.
+The pump drives the ions and stays prescribed. For local feedback the
+combined field sees $n_b(1+\eta)$ before each SRS and TPD source update.
+For a light substep of length $h$ the extra phase relative to the fixed
+background is
+
+$$
+\exp\left[-i\frac{\omega_{p0}h}{2}\frac{n_b}{n_{\rm env}}\eta_{\rm mid}\right].
+$$
+
+The timeline interpolates between the old and new ion densities at the
+light substep midpoint, including when one ion step spans multiple field
+steps. Disabling `terms.light.interpolate_sources` selects the new density.
+Raman absorption, when enabled, uses the same perturbed density.
+
+```text
+pump(t), E1(t), ion state
+        │
+        ├──► SplitStep.iaw_first ──► IonAcousticWave ──► updated ion state
+        │                                    │
+        │                            density timeline
+        ▼                                    ▼
+CombinedSolver ──► local phase and absorption ──► SRS + TPD source
+    ▲                                                 │
+    │                               longitudinal / transverse propagation
+    │                                                 │
+    └──── next light substep ◄──── noise and absorber ─┘
+```
+
+For an external waveform, start from a prepared spectral combined config
+(after grid and background setup). Supply complex fields in component-first
+XY layout `(2, nx, ny)` for an in-plane pump or component-last XYZ layout
+`(nx, ny, 3)` with `xy=False`. The returned dictionary carries `E1` and
+the enabled ion fields between steps. This API accepts unpacked fields.
+
+```python
+from adept._lpse2d_cpp.core.vector_field import SplitStep
+
+step = SplitStep(cfg)
+state = step.initial_prescribed_state(field_xy)
+state = step.advance_prescribed(0.0, state, pump_xy, xy=True)
+```
+
+Here `pump_xy(t)` returns the pump at time $t$ in ps. An optional
+`noise_stop_ps` disables longitudinal noise at and after that time. Use
+`checkpoint_substeps=True` to rematerialize individual XY substeps during
+differentiation. XY requires unmasked combined sources and an unfiltered
+pump. Use the full module for pump depletion, seed injection, hybrid
+particles or quasilinear evolution.
 
 ### Hybrid particles and the 2D boundary
 
