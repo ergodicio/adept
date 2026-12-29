@@ -244,7 +244,7 @@ def test_tpd_depletion_k_filter_masks_light_band():
 
 def test_lpse_landau_form_prefactor_ratio():
     """LPSE's sqrt(1 + 3x^2) vs MATLAB's (1 + 1.5x^2), x = k lambda_D, with identical
-    exponents: 0.7% at x = 0.3 and 3.9% at x = 0.5 (hand check in the vault gap audit)."""
+    exponents: 0.7% at x = 0.3 and 3.9% at x = 0.5 (hand check in the parity gap audit)."""
     from adept._lpse2d_cpp.core.epw import landau_damping_rate
 
     wp0, vte_sq = 2.0, 0.01
