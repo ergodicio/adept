@@ -267,6 +267,7 @@ class DampingModel(BaseModel):
     ``LD_multiplier``."""
 
     collisions: bool | float
+    combined_collisions: Literal["raman", "longitudinal"] = "raman"
     landau: bool
     landau_form: Literal["matlab", "lpse", "relativistic", "relativistic_2d", "relativistic_3d"] = "relativistic"
     landau_lower_threshold: float = 0.0

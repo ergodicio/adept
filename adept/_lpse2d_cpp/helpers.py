@@ -144,8 +144,8 @@ def write_units(cfg: dict) -> dict:
                 / 2
                 * timeScale
             )
-        elif isinstance(cfg["terms"]["epw"]["damping"]["collisions"], float):
-            nu_coll = cfg["terms"]["epw"]["damping"]["collisions"]
+        else:
+            nu_coll = float(cfg["terms"]["epw"]["damping"]["collisions"])
     else:
         nu_coll = 0.0  # nu_ee + nu_ei + nu_sideloss
 
@@ -615,6 +615,13 @@ def get_derived_quantities(cfg: dict) -> dict:
     srs_on = bool(source_terms.get("srs", False))
     tpd_on = bool(source_terms.get("tpd", False))
     epw_solver = cfg["terms"]["epw"].get("solver", "separate")
+    if cfg["terms"]["epw"]["damping"].get("combined_collisions", "raman") != "raman":
+        from adept._lpse2d_cpp.core.combined import combined_collision_rate
+        from adept._lpse2d_cpp.core.epw import longitudinal_collision_rate
+
+        # Validate raw dictionaries as well as decks that passed through DampingModel.
+        longitudinal_collision_rate(cfg)
+        combined_collision_rate(cfg)
     if epw_solver == "combined":
         if srs_on != tpd_on:
             raise ValueError(
@@ -2579,7 +2586,7 @@ def prescribed_pump_x_flux(cfg: dict, E0, swelling):
 
 
 def get_default_save_func(cfg):
-    from adept._lpse2d_cpp.core.epw import analytic_landau_rate
+    from adept._lpse2d_cpp.core.epw import analytic_landau_rate, longitudinal_collision_rate
 
     srs_on = cfg["terms"]["epw"]["source"].get("srs", False)
     pump_evolved = cfg["terms"].get("light", {}).get("pump_depletion", False)
@@ -2629,7 +2636,8 @@ def get_default_save_func(cfg):
     k_sq = np.array(kx[:, None] ** 2 + ky[None, :] ** 2)
     zero_mask = np.where(k_sq > 0, 1.0, 0.0)
     # the same static rate (form, threshold, multiplier) the solver applies
-    gamma_total = np.array(analytic_landau_rate(cfg)) + derived.get("nu_coll", 0.0) * zero_mask
+    nu_coll_arr = longitudinal_collision_rate(cfg) * zero_mask
+    gamma_total = np.array(analytic_landau_rate(cfg)) + nu_coll_arr
     energy_loss_factor = (1.0 - np.exp(-2.0 * gamma_total * dt)) / dt  # 1/ps, per k mode
     boundary_sq_loss = (1.0 - np.array(cfg["grid"]["absorbing_boundaries"]) ** 2) / dt  # 1/ps, per cell
 
@@ -2638,8 +2646,8 @@ def get_default_save_func(cfg):
     energy_total_factor = epw_total_energy_factor(cfg)
 
     # terms.epw.solver: combined -- the EPW is the combined field's longitudinal part, damped by the
-    # Landau rate in k-space and, with the whole field, by the Raman absorption nu_R (n/n_env + dn)^2
-    # in x-space (CombinedSolver); the EPW collisions play no part
+    # Landau and optional longitudinal collisions in k-space. The default LPSE
+    # model instead accounts for whole-field Raman absorption in x-space.
     combined_epw = cfg["terms"]["epw"].get("solver", "separate") == "combined"
     if combined_epw:
         from adept._lpse2d_cpp.core.combined import combined_collision_rate
@@ -2653,7 +2661,6 @@ def get_default_save_func(cfg):
         boundary_sq_loss = (
             1.0 - np.array(cfg["grid"].get("combined_absorbing_boundaries", cfg["grid"]["absorbing_boundaries"])) ** 2
         ) / dt
-        energy_loss_factor = (1.0 - np.exp(-2.0 * np.array(analytic_landau_rate(cfg)) * dt)) / dt
 
     # HPE: the damping is dynamic (y["gamma_L"]), so the dissipation diagnostic must
     # use the state's rate; also emit the hot-electron scalars and the histogram
@@ -2663,7 +2670,6 @@ def get_default_save_func(cfg):
     qle_terms = cfg["terms"].get("qle") or {}
     qle_rate = bool(qle_terms.get("active", False)) and bool(qle_terms.get("landau_evolution", False))
     dynamic_rate = bool(hpe_on) or qle_rate
-    nu_coll_arr = 0.0 if combined_epw else derived.get("nu_coll", 0.0) * zero_mask
     # the applied rate can be negative (inverse Landau damping) with terms.hpe.allow_growth and with
     # the QLE rate (a rising slope of the evolved VDF)
     signed_loss = bool(hpe_on and cfg["terms"]["hpe"].get("allow_growth", False)) or qle_rate

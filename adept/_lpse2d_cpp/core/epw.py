@@ -1,3 +1,5 @@
+from dataclasses import dataclass
+
 import jax
 import numpy as np
 from jax import Array
@@ -167,24 +169,53 @@ def analytic_landau_rate(cfg: dict) -> Array:
     return rate * multiplier
 
 
+def longitudinal_collision_rate(cfg: dict) -> float:
+    """Spectral EPW amplitude loss in 1/ps. write_units already includes the factor of 1/2."""
+    epw = cfg["terms"]["epw"]
+    model = epw["damping"].get("combined_collisions", "raman")
+    combined = epw.get("solver") == "combined"
+    if model == "raman":
+        return 0.0 if combined else float(cfg["units"]["derived"].get("nu_coll", 0.0))
+    if model != "longitudinal":
+        raise ValueError("terms.epw.damping.combined_collisions must be raman or longitudinal")
+    if not combined or cfg["terms"].get("light", {}).get("solver") != "spectral":
+        raise ValueError("longitudinal combined_collisions requires combined EPW and spectral light solvers")
+    nu = float(cfg["units"]["derived"]["nu_coll"])
+    if not np.isfinite(nu) or nu < 0:
+        raise ValueError("longitudinal collision rate must be finite and non-negative")
+    return nu
+
+
+@dataclass(frozen=True)
+class EPWDamping:
+    """Longitudinal amplitude rates at the envelope density, in 1/ps."""
+
+    landau_per_ps: Array
+    collisions_per_ps: float
+
+    def factor(self, dt_ps: float, gamma_landau: Array | None = None) -> Array:
+        """An evolved Landau rate replaces the static spectrum."""
+        gamma = self.landau_per_ps if gamma_landau is None else gamma_landau
+        return jnp.exp(-(gamma + self.collisions_per_ps) * dt_ps)
+
+
 def noise_step(cfg: dict) -> tuple[float, float]:
     """
     The time step at which the active EPW solver applies the noise kick, and the collisional
     rate that damps the noised field over it: the EPW step and ``terms.epw.damping.collisions``
-    for the separate solver; the light sub-step ``dt / grid.light_substeps`` and the Raman
-    light's absorption (``terms.light.raman_absorption``, which damps the combined field) for the
+    for the separate solver; the light sub-step ``dt / grid.light_substeps`` and the selected
+    collision rate (whole-field Raman absorption or longitudinal EPW damping) for the
     combined solver, which adds the kick once per light step (LPSE
     ``LwSolver::addNoise_combinedSolver_spectral(dt)``, ``ZakharovSolver::addNoiseToPotential_fft``).
     ``noise_kick_spectrum`` and ``diagnostics.expected_noise_energy`` both take it, so the solver
     and the growth-fit noise floor stay consistent.
     """
     grid = cfg["grid"]
-    nu = float(cfg["units"]["derived"].get("nu_coll", 0.0))
+    nu = longitudinal_collision_rate(cfg)
     if cfg["terms"]["epw"].get("solver", "separate") == "combined":
-        from adept._lpse2d_cpp.core.raman import light_absorption_rates
+        from adept._lpse2d_cpp.core.combined import combined_collision_rate
 
-        _, raman_rate = light_absorption_rates(cfg)
-        return grid["dt"] / int(grid.get("light_substeps", 1)), 0.0 if raman_rate is None else float(raman_rate)
+        return grid["dt"] / int(grid.get("light_substeps", 1)), nu + combined_collision_rate(cfg)
     return grid["dt"], nu
 
 
@@ -228,7 +259,7 @@ def noise_kick_spectrum(cfg: dict, dt: float | None = None, nu_coll: float | Non
 
     ``dt`` and ``nu_coll`` default to the EPW step and ``terms.epw.damping.collisions``; pass
     ``noise_step(cfg)`` for the step the active solver actually uses (the combined solver: its
-    light sub-step and the Raman light's rate, as LPSE's ``addNoise_combinedSolver_spectral(dt)``
+    light sub-step and the selected collision rate, as ``addNoise_combinedSolver_spectral(dt)``
     / ``addNoiseToPotential_fft`` do in combined mode).
     """
     grid = cfg["grid"]
