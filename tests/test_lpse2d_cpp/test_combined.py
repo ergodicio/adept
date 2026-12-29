@@ -876,7 +876,7 @@ def test_combined_dissipation_diagnostic_uses_the_combined_damping():
     from adept._lpse2d_cpp.core.iaw import iaw_feedback_factor
     from adept._lpse2d_cpp.helpers import get_default_save_func, get_save_quantities
 
-    def run(landau):
+    def run(landau, longitudinal=False):
         with open("tests/test_lpse2d_cpp/configs/srs.yaml") as fi:
             cfg = deepcopy(yaml.safe_load(fi))
         cfg["units"]["envelope density"] = 0.2
@@ -892,6 +892,9 @@ def test_combined_dissipation_diagnostic_uses_the_combined_damping():
             "absorption": False,
             "raman_absorption": 300.0,
         }
+        if longitudinal:
+            cfg["terms"]["light"]["raman_absorption"] = False
+            cfg["terms"]["epw"]["damping"]["combined_collisions"] = "longitudinal"
         cfg = get_save_quantities(_finish(cfg))
         nx, ny = cfg["grid"]["nx"], cfg["grid"]["ny"]
         rng = np.random.default_rng(13)
@@ -926,6 +929,12 @@ def test_combined_dissipation_diagnostic_uses_the_combined_damping():
     prefactor = 0.25 * grid["dx"] * d["x_norm"] * d["e_norm"] ** 2
     landau_part = prefactor * factor * np.sum(loss_l * k_sq * np.abs(phi_k) ** 2) / (nx * ny**2)
     want = landau_part + factor * loss_c * float(out["epw_energy"])
+    assert float(out["epw_dissipation"]) == pytest.approx(want, rel=1e-12)
+
+    cfg, phi_k, out = run(landau=True, longitudinal=True)
+    rate = np.asarray(analytic_landau_rate(cfg)) + d["nu_coll"]
+    loss = -np.expm1(-2.0 * rate * dt) / dt
+    want = prefactor * factor * np.sum(loss * k_sq * np.abs(phi_k) ** 2) / (nx * ny**2)
     assert float(out["epw_dissipation"]) == pytest.approx(want, rel=1e-12)
 
 
@@ -1032,13 +1041,16 @@ def test_combined_absorption_follows_the_evolved_ion_density():
 
 
 @pytest.mark.parametrize("noise", [False, True])
-def test_prescribed_xy_matches_combined_and_adjoint(noise):
+@pytest.mark.parametrize("longitudinal", [False, True])
+def test_prescribed_xy_matches_combined_and_adjoint(noise, longitudinal):
     import jax
 
     from adept._lpse2d_cpp.core.combined import CombinedSolver
 
-    raw = _combined_raw(raman_absorption=2.0)
-    raw["terms"]["epw"]["damping"]["landau"] = False
+    raw = _combined_raw(raman_absorption=False if longitudinal else 2.0)
+    raw["terms"]["epw"]["damping"].update(
+        landau=longitudinal, collisions=longitudinal, combined_collisions="longitudinal" if longitudinal else "raman"
+    )
     raw["terms"]["epw"]["boundary"]["x"] = "absorbing"
     raw["terms"]["epw"]["source"].update(
         tpd=True, srs=True, noise=noise, noise_model="flat", noise_seed=3, noise_amplitude=1.0
@@ -1082,12 +1094,10 @@ def test_prescribed_xy_rejects_incompatible_physics_and_shapes():
     xy = jnp.zeros((2, s.nx, s.ny), complex)
     with pytest.raises(ValueError, match="shape"):
         s.advance_xy_substep(0.0, xy, xy[:1])
-    s.landau_enabled = False
     for key, value in (
         ("sources_on", False),
         ("pump_depletion", True),
         ("seed_enabled", True),
-        ("landau_enabled", True),
         ("evolved_landau", True),
         ("pump_filter_enabled", True),
         ("source_mask", xy[0].real),
@@ -1098,3 +1108,92 @@ def test_prescribed_xy_rejects_incompatible_physics_and_shapes():
         with pytest.raises(ValueError, match="XY requires"):
             s.advance_xy_substep(0.0, xy, xy)
         setattr(s, key, original)
+
+
+@pytest.mark.parametrize("landau", [False, True])
+@pytest.mark.parametrize("collisions", [False, True])
+def test_hfhi_oblique_mode_decay(landau, collisions):
+    """One RES-343 subcycled step on an EPW, two light polarizations and a uniform field."""
+    from adept._lpse2d_cpp.core.combined import CombinedSolver
+    from adept._lpse2d_cpp.core.epw import analytic_landau_rate
+
+    raw = _combined_raw()
+    raw["units"]["reference electron temperature"] = "4000eV"
+    raw["density"]["val"] = 0.25
+    raw["grid"].update(
+        dt="0.5fs",
+        dx="0.125um",
+        xmax="8um",
+        ymin="-4um",
+        ymax="4um",
+        light_substeps=2,
+        low_pass_filter=0.8,
+        dealias="rectangular",
+    )
+    raw["terms"]["epw"]["source"].update(tpd=True, srs=True)
+    raw["terms"]["epw"]["damping"].update(landau=landau, collisions=collisions, combined_collisions="longitudinal")
+    cfg = _finish(raw)
+    s = CombinedSolver(cfg)
+    i = 24
+    k = float(s.kx[i])
+    k2 = 2 * k**2
+    wave = jnp.exp(1j * k * (s.x[:, None] + s.y[None, :]))[..., None]
+    longitudinal = wave * jnp.array([1.0, 1.0, 0.0])
+    transverse = wave * jnp.array([-1j, 1j, 2.0])
+    field = longitudinal + transverse + 0.5
+    gamma = float(analytic_landau_rate(cfg)[i, i])
+    assert (gamma > 1) if landau else (gamma == 0)
+    # NRL amplitude rate at 351 nm, n_c/4, 4 keV, Z=6 is already nu_ei / 2.
+    nu = 0.601018286 if collisions else 0.0
+    assert s.epw_damping.collisions_per_ps == pytest.approx(nu)
+    decay = np.exp(-(gamma + nu) * s.dt)
+    expected = (
+        longitudinal * decay * np.exp(-1.5j * s.vte_sq * k2 / s.wp0 * s.dt)
+        + transverse * np.exp(-0.5j * s.c**2 * k2 / s.wp0 * s.dt)
+        + 0.5
+    )
+    zero = jnp.zeros_like(field)
+    actual = s(0.0, {"E1": field, "E0": zero}, {}, E0_fn=lambda t: zero)[1]
+    np.testing.assert_allclose(actual, expected, atol=2e-12, rtol=0)
+    np.testing.assert_allclose(s.epw_energy(actual), 2 * decay**2, atol=2e-12, rtol=0)
+
+    xy = jnp.moveaxis(field[..., :2], -1, 0)
+    for sub in range(s.n_sub):
+        xy = s.advance_xy_substep(sub * s.dt_l, xy, jnp.zeros_like(xy))
+    np.testing.assert_allclose(jnp.moveaxis(xy, 0, -1), expected[..., :2], atol=2e-12, rtol=0)
+
+
+def test_longitudinal_thermal_noise_and_rate_override():
+    from adept._lpse2d_cpp.core.combined import CombinedSolver
+    from adept._lpse2d_cpp.core.epw import noise_kick_spectrum, noise_step
+
+    raw = _combined_raw()
+    raw["grid"]["light_substeps"] = 2
+    raw["terms"]["epw"]["damping"].update(combined_collisions="longitudinal", collisions=5, landau=False)
+    raw["terms"]["epw"]["source"].update(noise=True, noise_model="thermal", noise_seed=3)
+    cfg = _finish(raw)
+    s = CombinedSolver(cfg)
+    assert noise_step(cfg) == (s.dt_l, 5.0)
+    np.testing.assert_allclose(s.noise_kick, noise_kick_spectrum(cfg, dt=s.dt_l, nu_coll=5.0))
+    phi = _random_phi(cfg, 3)
+    evolved = jnp.full_like(s.k_sq, 7.0)
+    result = s.propagate_combined(_field_from_phi(phi, cfg), evolved)
+    np.testing.assert_allclose(s.potential(result), phi * s.disp_L * np.exp(-12.0 * s.dt_l), atol=1e-12)
+
+
+def test_reject_overlapping_combined_collision_models():
+    from adept._lpse2d_cpp.core.combined import CombinedSolver
+
+    raw = _combined_raw(absorption=True)
+    raw["terms"]["epw"]["damping"].update(combined_collisions="longitudinal", collisions=True)
+    with pytest.raises(ValueError, match="Raman absorption"):
+        CombinedSolver(_finish(raw))
+
+
+@pytest.mark.parametrize("solver,light", [("combined", "fd"), ("separate", "spectral")])
+def test_longitudinal_collision_mode_requires_combined_spectral(solver, light):
+    raw = _combined_raw(solver=light)
+    raw["terms"]["epw"]["solver"] = solver
+    raw["terms"]["epw"]["damping"].update(combined_collisions="longitudinal", collisions=True)
+    with pytest.raises(ValueError, match="combined EPW and spectral light"):
+        _finish(raw)

@@ -10,6 +10,11 @@ longitudinal part. The potential ``phi_k = i k . E1_k / k^2`` is *derived* from 
 every step (``ZakharovSolver::makePotentialFromE_fft``) for the diagnostics, the IAW
 ponderomotive drive and the HPE tracker; it is not an independent state variable.
 
+By default the collision model follows LPSE. With
+``terms.epw.damping.combined_collisions: longitudinal``, set Raman absorption
+to zero and apply ``terms.epw.damping.collisions`` only to the longitudinal
+projection alongside Landau damping. The noise uses the same collision rate.
+
 Per light sub-step (``LightSolver::evolveSpectral``, ``LightSolver.cpp:3600-3779``):
 
 1. x-space scattering potential on the whole field, ``exp(-i dt wp0/2 (n_tot/n_env - 1))``
@@ -33,7 +38,7 @@ Per light sub-step (``LightSolver::evolveSpectral``, ``LightSolver.cpp:3600-3779
    the k > 0 modes outside the retained band zeroed and the k = 0 mode left untouched, as
    LPSE (the absolute-SRS light near n_c/4 sits at k_x ~ 0);
 4. the EPW noise source on the longitudinal part (``noise_model`` as in ``epw.py``), built
-   for the light sub-step with the Raman rate as its collisional part
+   for the light sub-step with the selected collision rate
    (``LwSolver::addNoise_combinedSolver_spectral(dt)``, ``ZakharovSolver::addNoiseToPotential_fft``);
 5. the absorbing layers.
 
@@ -62,7 +67,13 @@ from jax import Array, lax
 from jax import numpy as jnp
 
 from adept._base_ import get_envelope
-from adept._lpse2d_cpp.core.epw import analytic_landau_rate, noise_kick_spectrum, noise_step
+from adept._lpse2d_cpp.core.epw import (
+    EPWDamping,
+    analytic_landau_rate,
+    longitudinal_collision_rate,
+    noise_kick_spectrum,
+    noise_step,
+)
 from adept._lpse2d_cpp.core.kap import KapPhases
 from adept._lpse2d_cpp.core.light import CoupledLight
 from adept._lpse2d_cpp.core.pulse import PulseShape
@@ -104,8 +115,10 @@ def combined_collision_rate(cfg: dict) -> float:
     """``nu_R`` (1/ps): the combined field's collisional damping rate at ``n = n_env``, the Raman light's
     absorption (``terms.light.raman_absorption``, following ``absorption``) at its own critical density.
     The field is damped by ``exp(-nu_R dt (n/n_env + dn f_R)^2)`` in x-space (``f_R`` the Raman
-    class's IAW feedback factor); the EPW collisions play no part."""
+    class's IAW feedback factor). This is zero in longitudinal collision mode."""
     _, raman_rate = light_absorption_rates(cfg)
+    if raman_rate and cfg["terms"]["epw"]["damping"].get("combined_collisions") == "longitudinal":
+        raise ValueError("longitudinal EPW collisions require zero Raman absorption (terms.light.raman_absorption)")
     return 0.0 if raman_rate is None else float(raman_rate)
 
 
@@ -185,6 +198,12 @@ class CombinedSolver(SmoothPumpInjector):
         )
         self.landau_rate = analytic_landau_rate(cfg)
         self.disp_L = jnp.exp(-1j * self.dt_l * 1.5 * self.vte_sq / self.wp0 * self.k_sq) * self.band
+        self.epw_damping = EPWDamping(self.landau_rate, longitudinal_collision_rate(cfg))
+        # Both layouts use the same prepared static propagator. Dynamic rates
+        # start from bare dispersion and replace the static Landau spectrum.
+        self.prop_L = self.disp_L
+        if not self.evolved_landau and (self.landau_enabled or self.epw_damping.collisions_per_ps):
+            self.prop_L = self.disp_L * self.epw_damping.factor(self.dt_l)
         self.prop_T = jnp.exp(-1j * self.dt_l * self.c**2 / (2.0 * self.wp0) * self.k_sq) * self.propagation_band
         self.detune = jnp.exp(-1j * self.dt_l * self.wp0 / 2.0 * (self.n_over_env - 1.0))
         self.collisional = jnp.exp(-self.nu_raman * self.dt_l * self.n_over_env**2)
@@ -217,7 +236,7 @@ class CombinedSolver(SmoothPumpInjector):
         if self.noise_enabled:
             import jax
 
-            # built for the light sub-step at which add_noise applies it, with the Raman light's rate
+            # built for the light sub-step at which add_noise applies it, with the selected collision rate
             dt_noise, nu_noise = noise_step(cfg)
             self.noise_kick = jnp.asarray(noise_kick_spectrum(cfg, dt=dt_noise, nu_coll=nu_noise))
             seed = source_cfg.get("noise_seed")
@@ -290,6 +309,15 @@ class CombinedSolver(SmoothPumpInjector):
 
     # ------------------------------------------------------------- helpers --
 
+    def project(self, field: Array) -> tuple[Array, Array]:
+        """EPW and Raman spectra of a component-last real-space field."""
+        return longitudinal_transverse(field, self.kx, self.ky, self.one_over_k_sq)
+
+    def epw_energy(self, field: Array) -> Array:
+        """Full-box mean squared longitudinal field, in code field units squared."""
+        longitudinal, _ = self.project(field)
+        return jnp.sum(jnp.abs(longitudinal) ** 2) / (self.nx * self.ny) ** 2
+
     def potential(self, E1: Array) -> Array:
         return potential_from_field(E1, self.kx, self.ky, self.one_over_k_sq, self.band)
 
@@ -315,9 +343,9 @@ class CombinedSolver(SmoothPumpInjector):
         rho = jnp.fft.ifft2(1j * k_dot(fft2c(E1), self.kx, self.ky) * self.band)
         return self.depletion_coeff * jnp.exp(1j * self.delta_w * t) * E1 * rho[..., None]
 
-    def propagate_combined(self, E1: Array, gamma_landau) -> Array:
-        longitudinal_k, transverse_k = longitudinal_transverse(E1, self.kx, self.ky, self.one_over_k_sq)
-        exp_l = self.disp_L * jnp.exp(-gamma_landau * self.dt_l)
+    def propagate_combined(self, E1: Array, gamma_landau: Array | None = None) -> Array:
+        longitudinal_k, transverse_k = self.project(E1)
+        exp_l = self.prop_L if gamma_landau is None else self.disp_L * self.epw_damping.factor(self.dt_l, gamma_landau)
         return ifft2c(exp_l[..., None] * longitudinal_k + self.prop_T[..., None] * transverse_k)
 
     def _noise_potential(self, t: float) -> Array:
@@ -349,13 +377,14 @@ class CombinedSolver(SmoothPumpInjector):
             not self.sources_on
             or self.pump_depletion
             or self.seed_enabled
-            or self.landau_enabled
             or self.evolved_landau
             or self.pump_filter_enabled
             or self.source_mask is not None
             or not isinstance(self.source_mask1, float)
         ):
-            raise ValueError("XY requires unmasked combined sources, unfiltered prescribed pump, no seed or Landau")
+            raise ValueError(
+                "XY requires unmasked combined sources, unfiltered prescribed pump, no seed or evolved Landau"
+            )
 
         kx, ky = self.kx[:, None], self.ky[None, :]
         field = field * (self.detune * self.collisional)
@@ -373,7 +402,7 @@ class CombinedSolver(SmoothPumpInjector):
 
         projection = (kx * spectrum[0] + ky * spectrum[1]) * self.one_over_k_sq
         longitudinal = jnp.stack([kx * projection, ky * projection])
-        spectrum = self.disp_L * longitudinal + self.prop_T * (spectrum - longitudinal)
+        spectrum = self.prop_L * longitudinal + self.prop_T * (spectrum - longitudinal)
 
         # The native kick follows propagation and precedes the real-space absorber.
         def kick(z):
@@ -449,12 +478,7 @@ class CombinedSolver(SmoothPumpInjector):
             return detune, collisional, detune0, absorb0
 
         fixed = x_space_factors(iaw_tl.new) if iaw_tl.constant else None
-        if self.evolved_landau:
-            gamma_landau = y["gamma_L"]
-        elif self.landau_enabled:
-            gamma_landau = self.landau_rate
-        else:
-            gamma_landau = jnp.zeros_like(self.k_sq)
+        gamma_landau = y["gamma_L"] if self.evolved_landau else None
         pump_args = driver_args.get("E0") if self.pump_depletion else None
         seed_args = driver_args["E1"] if self.seed_enabled else None
 
