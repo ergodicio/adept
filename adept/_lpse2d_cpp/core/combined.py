@@ -363,13 +363,27 @@ class CombinedSolver(SmoothPumpInjector):
         e_k = e_k.at[..., 1].add(-1j * self.ky[None, :] * phi_kick)
         return ifft2c(e_k)
 
-    def advance_xy_substep(self, t: float, field: Array, pump: Array, *, noise_stop_ps=None) -> Array:
-        """One light substep for a prescribed in-plane pump and fixed background.
+    def _combined_factors(self, dn):
+        """Shared XYZ/XY phase and Raman absorption at the local perturbed density."""
+        if dn is None:
+            return self.detune, self.collisional
+        delta = dn * self.iaw_feedback
+        detune = self.detune * jnp.exp(-0.5j * self.dt_l * self.wp0 * delta).astype(self.detune.dtype)
+        collisional = self.collisional
+        if self.nu_raman:
+            n_eff = self.n_over_env + delta
+            collisional = jnp.exp(-self.nu_raman * self.dt_l * n_eff**2).astype(self.collisional.dtype)
+        return detune, collisional
 
-        Both real-space envelopes have shape (2, nx, ny), with zero out-of-plane
-        component by construction. Pass the pump and time at the start of this
-        substep. There is no IAW input. Use __call__ for general combined runs.
-        An optional noise cutoff is exclusive, on the same clock as t.
+    def advance_xy_substep(
+        self, t: float, field: Array, pump: Array, *, noise_stop_ps=None, iaw_density: Array | None = None
+    ) -> Array:
+        """One light substep for a prescribed in-plane pump.
+
+        Both envelopes have shape (2, nx, ny). Sample the pump at the start
+        and the optional (nx, ny) fractional density at the substep midpoint.
+        SplitStep.advance_prescribed handles the ion evolution and sampling.
+        The optional noise cutoff is exclusive, on the same clock as t.
         """
         if field.shape != (2, self.nx, self.ny) or pump.shape != field.shape:
             raise ValueError("field and pump must both have shape (2, nx, ny)")
@@ -387,7 +401,10 @@ class CombinedSolver(SmoothPumpInjector):
             )
 
         kx, ky = self.kx[:, None], self.ky[None, :]
-        field = field * (self.detune * self.collisional)
+        if iaw_density is not None and iaw_density.shape != (self.nx, self.ny):
+            raise ValueError("iaw_density must have shape (nx, ny)")
+        detune, collisional = self._combined_factors(iaw_density)
+        field = field * (detune * collisional)
         spectrum = jnp.fft.fft2(field)
         rho = jnp.fft.ifft2(1j * (kx * spectrum[0] + ky * spectrum[1]) * self.band)
 
@@ -443,11 +460,14 @@ class CombinedSolver(SmoothPumpInjector):
 
     # ---------------------------------------------------------------- step --
 
-    def __call__(self, t: float, y: dict, driver_args: dict, E0_fn=None) -> tuple[Array, Array, Array]:
+    def __call__(
+        self, t: float, y: dict, driver_args: dict, E0_fn=None, *, noise_stop_ps=None
+    ) -> tuple[Array, Array, Array]:
         """Advance over one EPW step. Returns (E0, E1, phi_k).
 
         ``E0_fn(t)`` gives the prescribed pump when it is not evolved; ``driver_args["E0"]``
-        the injector parameters when it is."""
+        the injector parameters when it is. As in XY, the optional cutoff
+        excludes noise at and after noise_stop_ps."""
         E1 = y["E1"]
         E0 = y["E0"]
         # an array (fixed) or timeline.Linear read at each sub-step's middle (LPSE
@@ -459,13 +479,7 @@ class CombinedSolver(SmoothPumpInjector):
             pump at the effective density, the IAW perturbation included through each wave's own
             feedback switch (as RamanLight / CoupledLight): ``(n/n_env + dn f_R)^2`` for the
             combined field, ``(n/nc (1 + dn f_0 n_env/n))^2`` for the pump."""
-            detune = self.detune
-            collisional = self.collisional
-            if dn is not None:
-                detune = detune * jnp.exp(-1j * self.dt_l * self.wp0 / 2.0 * dn * self.iaw_feedback)
-                if self.nu_raman:
-                    n_eff = self.n_over_env + dn * self.iaw_feedback
-                    collisional = jnp.exp(-self.nu_raman * self.dt_l * n_eff**2)
+            detune, collisional = self._combined_factors(dn)
             if not self.pump_depletion:
                 return detune, collisional, None, None
             detune0 = self.detune0
@@ -510,7 +524,10 @@ class CombinedSolver(SmoothPumpInjector):
                 E0 = self.propagate_pump(E0)
             # 4. noise on the longitudinal part
             if self.noise_enabled:
-                E1 = self.add_noise(t_i, E1)
+                if noise_stop_ps is None:
+                    E1 = self.add_noise(t_i, E1)
+                else:
+                    E1 = lax.cond(t_i < noise_stop_ps, lambda z: self.add_noise(t_i, z), lambda z: z, E1)
             # 5. absorbing layers
             E1 = E1 * self.boundary[..., None]
             if self.pump_depletion:

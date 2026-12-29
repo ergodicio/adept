@@ -17,6 +17,7 @@ from jax import Array
 from jax import numpy as jnp
 
 from adept._base_ import get_envelope
+from adept._lpse2d_cpp.datamodel import IonSpecies
 
 
 def next_smooth_fft_size(n, max_prime=7):
@@ -86,8 +87,8 @@ def write_units(cfg: dict) -> dict:
 
     Te = _Q(cfg["units"]["reference electron temperature"]).to("keV").value
     Ti = _Q(cfg["units"]["reference ion temperature"]).to("keV").value
-    Z = cfg["units"]["ionization state"]
-    A = cfg["units"]["atomic number"]
+    ion = IonSpecies.model_validate(cfg["units"])
+    Z, A = ion.ionization_state, ion.mass_number
     lam0 = _Q(cfg["units"]["laser_wavelength"]).to("um").value
     I0 = _Q(cfg["units"]["laser intensity"]).to("W/cm^2").value
     envelopeDensity = cfg["units"]["envelope density"]

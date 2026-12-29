@@ -341,6 +341,191 @@ def _combined_raw(**light):
     return cfg
 
 
+def _prescribed_cfg(*, mass=12, charge=6, stride=1, interpolate=True, active=True, absorption=False, damped=False):
+    raw = _combined_raw(raman_absorption=absorption, interpolate_sources=interpolate)
+    raw["units"].pop("atomic number")
+    raw["units"].update({"mass number": mass, "ionization state": charge, "reference electron temperature": "4keV"})
+    raw["grid"]["light_substeps"] = 2
+    raw["terms"]["epw"]["source"].update(tpd=True, srs=True)
+    raw["terms"]["epw"]["damping"] = {
+        "landau": damped,
+        "collisions": damped,
+        "combined_collisions": "longitudinal" if damped else "raman",
+    }
+    raw["terms"]["iaw"] = {
+        "active": active,
+        "solver": "spectral",
+        "stride": stride,
+        "damping": {"landau_form": "full"},
+    }
+    return _finish(raw)
+
+
+def test_prescribed_ion_species_and_legacy_mass():
+    from adept._lpse2d_cpp.core.vector_field import SplitStep
+    from adept._lpse2d_cpp.lpse_deck import ZakUnits
+
+    cfg = _prescribed_cfg()
+    carbon = SplitStep(cfg).iaw
+    heavy = SplitStep(_prescribed_cfg(mass=40)).iaw
+    partial = SplitStep(_prescribed_cfg(charge=3.5)).iaw
+    assert carbon.cs == pytest.approx(0.464264176)
+    assert carbon.cs / heavy.cs == pytest.approx(np.sqrt(40 / 12))
+    assert carbon.ponderomotive_prefactor / heavy.ponderomotive_prefactor == pytest.approx(40 / 12)
+    assert partial.cs / carbon.cs == pytest.approx(np.sqrt((3.5 * 4 + 3) / (6 * 4 + 3)))
+    assert partial.ponderomotive_prefactor / carbon.ponderomotive_prefactor == pytest.approx(3.5 / 6)
+    legacy = _combined_raw()
+    legacy["units"].update({"atomic number": 12, "reference electron temperature": "4keV"})
+    assert ZakUnits.from_cfg(legacy).big_m == ZakUnits.from_cfg(cfg).big_m
+    assert _finish(legacy)["units"]["derived"]["mi"] == cfg["units"]["derived"]["mi"]
+
+
+@pytest.mark.parametrize("key", ["mass number", "ionization state"])
+@pytest.mark.parametrize("value", [0, -1, np.inf, np.nan, True])
+def test_ion_species_requires_positive_finite_parameters(key, value):
+    raw = _combined_raw()
+    del raw["units"]["atomic number"]
+    raw["units"].update({"mass number": 12, key: value})
+    with pytest.raises(ValueError, match=key):
+        _finish(raw)
+
+
+def test_ambiguous_mass_rejected():
+    raw = _combined_raw()
+    raw["units"]["mass number"] = 12
+    with pytest.raises(ValueError, match="only one ion mass"):
+        _finish(raw)
+
+
+@pytest.mark.parametrize(
+    "active,stride,interpolate", [(False, 1, True), (True, 1, True), (True, 3, True), (True, 3, False)]
+)
+def test_prescribed_ion_scan_and_adjoint(active, stride, interpolate):
+    import jax
+
+    from adept._lpse2d_cpp.core.vector_field import SplitStep
+
+    cfg = _prescribed_cfg(active=active, stride=stride, interpolate=interpolate, absorption=2.0)
+    step = SplitStep(cfg)
+    scale = cfg["units"]["derived"]["E0_source"]
+    field = (_random_transverse(cfg, 1) + _field_from_phi(_random_phi(cfg, 2), cfg)) * scale
+    pump = _random_transverse(cfg, 3) * (50 * scale)
+
+    def rollout(amplitude, xy):
+        def layout(a):
+            return jnp.moveaxis(a, -1, 0) if xy else jnp.pad(a, ((0, 0), (0, 0), (0, 1)))
+
+        def laser(t):
+            return layout(pump * amplitude * (1.0 + 10 * t) * jnp.exp(5j * t))
+
+        def advance(y, i):
+            return step.advance_prescribed(i * step.dt, y, laser, xy=xy, checkpoint_substeps=xy), None
+
+        initial = step.initial_prescribed_state(layout(field))
+        if active:
+            # Ensure a resolvable density-dependent phase and absorption even in a short scan.
+            initial["iaw_density"] = (
+                0.02 * jnp.cos(step.combined.kx[2] * step.combined.x[:, None]) + initial["iaw_density"]
+            )
+        final, _ = jax.lax.scan(advance, initial, jnp.arange(5))
+        e = jnp.moveaxis(final["E1"], 0, -1) if xy else final["E1"][..., :2]
+        return jnp.sum(abs(e / scale) ** 2), {**final, "E1": e / scale}
+
+    run = jax.jit(jax.value_and_grad(rollout, has_aux=True), static_argnums=1)
+    (_, xyz), grad = run(1.0, False)
+    (_, xy), xy_grad = run(1.0, True)
+    assert set(xy) == set(xyz)
+    assert ("iaw_density_old" in xy) == (stride > 1)
+    assert ("iaw_density" in xy) == active
+    for key in xy:
+        np.testing.assert_allclose(xy[key], xyz[key], atol=1e-12, rtol=1e-10)
+    assert abs(grad) > 1e-10
+    np.testing.assert_allclose(xy_grad, grad, rtol=1e-9, atol=1e-12)
+
+
+def test_prescribed_mobile_xy_matches_native_damped_step():
+    """Compare with the packed solver, including an ion step spanning two EPW steps."""
+    from adept._lpse2d_cpp.core.vector_field import SplitStep
+
+    cfg = _prescribed_cfg(stride=2, damped=True)
+    step = SplitStep(cfg)
+    assert step.combined.epw_damping.collisions_per_ps > 0
+    assert step.combined.landau_enabled
+    scale = cfg["units"]["derived"]["E0_source"]
+    field = scale * _field_from_phi(_random_phi(cfg, 3), cfg)
+    pump = 50 * scale * _random_transverse(cfg, 7)
+    xy = step.initial_prescribed_state(jnp.moveaxis(field, -1, 0))
+    full = {k: v for k, v in xy.items() if k.startswith("iaw_")}
+    pad = ((0, 0), (0, 0), (0, 1))
+    full["E0"] = jnp.pad(pump, pad).view(jnp.float64)
+    full["E1"] = jnp.pad(field, pad).view(jnp.float64)
+    full["epw"] = jnp.zeros(field.shape[:2], dtype=jnp.complex128).view(jnp.float64)
+    for i in range(5):
+        t = i * step.dt
+        full = step(t, full, {"drivers": {}})
+        xy = step.advance_prescribed(t, xy, lambda _: jnp.moveaxis(pump, -1, 0), xy=True)
+        expected = full["E1"].view(jnp.complex128)[..., :2]
+        np.testing.assert_allclose(jnp.moveaxis(xy["E1"], 0, -1) / scale, expected / scale, atol=1e-13, rtol=1e-10)
+        for key in ("iaw_density", "iaw_density_old", "iaw_velocity_divergence"):
+            np.testing.assert_allclose(xy[key], full[key], atol=1e-19, rtol=1e-10)
+    assert jnp.max(abs(xy["iaw_density"])) > 0
+
+
+def test_mobile_noise_cutoff_between_substeps():
+    from adept._lpse2d_cpp.core.vector_field import SplitStep
+
+    cfg = _prescribed_cfg(damped=True)
+    cfg["terms"]["epw"]["source"].update(noise=True, noise_model="flat", noise_seed=73, noise_amplitude=1e-9)
+    step = SplitStep(cfg)
+    grid = (step.combined.nx, step.combined.ny)
+    fields = []
+    for xy in (False, True):
+        zero = jnp.zeros((2, *grid) if xy else (*grid, 3), dtype=jnp.complex128)
+        initial = step.initial_prescribed_state(zero)
+        out = step.advance_prescribed(0.0, initial, lambda _, z=zero: z, xy=xy, noise_stop_ps=step.combined.dt_l)
+        fields.append(jnp.moveaxis(out["E1"], 0, -1) if xy else out["E1"][..., :2])
+        off = step.advance_prescribed(0.0, initial, lambda _, z=zero: z, xy=xy, noise_stop_ps=0.0)
+        np.testing.assert_array_equal(off["E1"], zero)
+    assert jnp.max(abs(fields[0])) > 0
+    np.testing.assert_allclose(*fields, atol=1e-22, rtol=1e-10)
+
+
+def test_prescribed_ion_drive_and_feedback_gradient():
+    """Isolate pump -> ion sound -> Raman sideband with the direct SRS/TPD source disabled."""
+    import jax
+
+    from adept._lpse2d_cpp.core.vector_field import SplitStep
+
+    cfg = _prescribed_cfg()
+    cfg["terms"]["epw"]["source"].update(tpd=False, srs=False)
+    step = SplitStep(cfg)
+    s = step.combined
+    k = float(s.kx[8])
+    mode = jnp.cos(k * s.x[:, None]) * jnp.ones_like(s.k_sq)
+    scale = cfg["units"]["derived"]["E0_source"]
+    unit_z = jnp.zeros((*mode.shape, 3), dtype=jnp.complex128).at[..., 2].set(1)
+
+    def sideband(depth):
+        def pump(t):
+            return scale * jnp.sqrt(1 + depth * mode)[..., None] * unit_z
+
+        first = step.advance_prescribed(0.0, step.initial_prescribed_state(scale * unit_z), pump)
+        second = step.advance_prescribed(s.dt, first, pump)
+        return 2 * jnp.mean(mode * second["E1"][..., 2]) / scale
+
+    # The two midpoint phases see 1/4 and 3/4 of the second step density.
+    # Their sidebands propagate for two and one light substeps respectively.
+    kick = s.dt * k**2 * step.iaw.ponderomotive_prefactor * (scale / s.w0) ** 2
+    dn = kick * step.iaw.p_nw[8, 0]
+    phase = jnp.exp(-0.5j * s.c**2 * k**2 * s.dt_l / s.wp0)
+    ramp = 0.22 / cfg["units"]["envelope density"]
+    background = jnp.exp(-0.5j * s.wp0 * 2 * s.dt * (ramp - 1))
+    expected = -0.5j * s.wp0 * s.dt_l * ramp * dn * (0.25 * phase**2 + 0.75 * phase) * background
+    _, tangent = jax.jvp(sideband, (0.0,), (1.0,))
+    assert abs(expected) > 0
+    np.testing.assert_allclose(tangent, expected, rtol=1e-11, atol=0)
+
+
 def test_combined_field_damps_with_the_raman_absorption_not_the_epw_collisions():
     """LightSolver::calculateScatteringPotential (Raman class): exp(-nu_R dt (n/n_env)^2) with
     raman.evolution.absorption; lw.collisionalDampingRate plays no part in combined mode."""

@@ -151,6 +151,29 @@ def ion_landau_rate(cfg: dict, k_sq: np.ndarray) -> np.ndarray:
     return 0.5 * w_i
 
 
+def initial_iaw_state(cfg: dict) -> dict[str, np.ndarray]:
+    """Zero ion fields shared by the full module and prescribed combined scans."""
+    state = {}
+    if cfg["terms"].get("iaw", {}).get("active", False):
+        iaw_shape = (cfg["grid"]["nx"], cfg["grid"]["ny"])
+        state["iaw_density"] = np.zeros(iaw_shape, dtype=np.float64)
+        state["iaw_velocity_divergence"] = np.zeros(iaw_shape, dtype=np.float64)
+        iaw_cfg = cfg["terms"]["iaw"]
+        if int(iaw_cfg.get("stride", 1) or 1) > 1:
+            # the density at the start of the current IAW step, which the waves interpolate
+            # from in the EPW steps between IAW updates (LPSE Nelf_old)
+            state["iaw_density_old"] = np.zeros(iaw_shape, dtype=np.float64)
+        s_fd = int(iaw_cfg.get("super_samples", 2)) if str(iaw_cfg.get("solver", "spectral")) == "fd" else 1
+        if s_fd > 1:
+            # the fd solver's super-sampled fields (plan 2 I.1)
+            from adept._lpse2d_cpp.core.iaw_fd import FD_STATE_KEYS
+
+            fine = (s_fd * iaw_shape[0], s_fd * iaw_shape[1] if iaw_shape[1] > 1 else 1)
+            state[FD_STATE_KEYS[0]] = np.zeros(fine, dtype=np.float64)
+            state[FD_STATE_KEYS[1]] = np.zeros(fine, dtype=np.float64)
+    return state
+
+
 class IonAcousticWave:
     """Advance the ion-acoustic density and velocity-divergence fields."""
 
@@ -337,7 +360,7 @@ class IonAcousticWave:
         z = float(units["ionization state"])
         te_kev = float(derived.get("Te", 0.0)) or float(_Q_kev(units["reference electron temperature"]))
         # cgs constants
-        e_cgs, me_cgs, mp_cgs, kb_cgs = 4.8032068e-10, 9.10938291e-28, 1.6726219e-24, 1.380649e-16
+        e_cgs, me_cgs, kb_cgs = 4.8032068e-10, 9.10938291e-28, 1.380649e-16
         te_k = te_kev * 1.0e3 * 1.16045e4
         te_ev = te_kev * 1.0e3
         lambda_um = 2.0 * np.pi * derived["c"] / derived["w0"]
@@ -355,7 +378,7 @@ class IonAcousticWave:
         g_factor = 1.0 / (1.0 + 3.3 / z)
         kappa = (8.0 / np.pi) ** 1.5 * g_factor * (kb_cgs * te_k) ** 2.5 / (z * e_cgs**4 * np.sqrt(me_cgs) * log_ei)
         kappa *= float(tf.get("conductivity_multiplier", 1.0))
-        mi_cgs = mp_cgs * float(units["atomic number"])
+        mi_cgs = derived["mi"] * derived["massScale"]
         field_scale = float(derived["fieldScale"])  # statV/cm per code field unit
         # d(div v)/dt [1/s^2] = Z nu(n)[1/s] |E|^2_cgs / (8 pi m_i kappa'); -> 1/ps^2 per code |E|^2
         base = z * field_scale**2 / (8.0 * np.pi * mi_cgs * kappa) * 1.0e-24 * 1.0e12  # per (1/ps rate)

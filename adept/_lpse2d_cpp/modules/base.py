@@ -122,23 +122,9 @@ class BaseLPSE2D(ADEPTModule):
 
             state[LEDGER_KEY] = np.zeros(len(LEDGER_CHANNELS), dtype=np.float64)
 
-        if self.cfg["terms"].get("iaw", {}).get("active", False):
-            iaw_shape = (self.cfg["grid"]["nx"], self.cfg["grid"]["ny"])
-            state["iaw_density"] = np.zeros(iaw_shape, dtype=np.float64)
-            state["iaw_velocity_divergence"] = np.zeros(iaw_shape, dtype=np.float64)
-            iaw_cfg = self.cfg["terms"]["iaw"]
-            if int(iaw_cfg.get("stride", 1) or 1) > 1:
-                # the density at the start of the current IAW step, which the waves interpolate
-                # from in the EPW steps between IAW updates (LPSE Nelf_old)
-                state["iaw_density_old"] = np.zeros(iaw_shape, dtype=np.float64)
-            s_fd = int(iaw_cfg.get("super_samples", 2)) if str(iaw_cfg.get("solver", "spectral")) == "fd" else 1
-            if s_fd > 1:
-                # the fd solver's super-sampled fields (plan 2 I.1)
-                from adept._lpse2d_cpp.core.iaw_fd import FD_STATE_KEYS
+        from adept._lpse2d_cpp.core.iaw import initial_iaw_state
 
-                fine = (s_fd * iaw_shape[0], s_fd * iaw_shape[1] if iaw_shape[1] > 1 else 1)
-                state[FD_STATE_KEYS[0]] = np.zeros(fine, dtype=np.float64)
-                state[FD_STATE_KEYS[1]] = np.zeros(fine, dtype=np.float64)
+        state.update(initial_iaw_state(self.cfg))
 
         if self.cfg["terms"].get("hpe", {}).get("active", False):
             from adept._lpse2d_cpp.core.hpe import load_particles

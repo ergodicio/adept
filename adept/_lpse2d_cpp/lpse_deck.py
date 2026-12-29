@@ -84,16 +84,18 @@ class ZakUnits:
 
     @classmethod
     def from_cfg(cls, cfg: dict) -> ZakUnits:
-        """The ZAK system of an adept config (``units`` block; ``atomic number`` is
-        ``MiOverMe / 1836.15`` as the translator writes it)."""
+        """The ZAK system of an ADEPT config. The translator uses A = MiOverMe / 1836.15."""
         from astropy.units import Quantity as _Q
 
+        from adept._lpse2d_cpp.datamodel import IonSpecies
+
         units = cfg["units"]
+        ion = IonSpecies.model_validate(units)
         return cls(
             _Q(units["reference electron temperature"]).to("keV").value,
             _Q(units["reference ion temperature"]).to("keV").value,
-            float(units["ionization state"]),
-            float(units["atomic number"]) * 1836.15,
+            ion.ionization_state,
+            ion.mass_number * 1836.15,
             float(units["envelope density"]),
             _Q(units["laser_wavelength"]).to("um").value,
         )
